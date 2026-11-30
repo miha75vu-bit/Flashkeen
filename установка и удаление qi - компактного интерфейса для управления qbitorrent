@@ -1,0 +1,120 @@
+cat << 'EOF' > /tmp/qui_manager.sh
+#!/bin/sh
+
+install_qui() {
+    set -e
+    echo "=========================================="
+    echo "Начинаем установку qui..."
+    echo "=========================================="
+
+    echo "1. Проверка и установка утилит (curl, ca-bundle, tar)..."
+    opkg update >/dev/null 2>&1 || true
+    opkg install curl ca-bundle tar >/dev/null 2>&1 || true
+
+    echo "2. Определение архитектуры процессора..."
+    UNAME_M=$(uname -m)
+    case "$UNAME_M" in
+        aarch64|arm64) ARCH="linux_arm64" ;;
+        armv7*)        ARCH="linux_armv7" ;;
+        mips*)         ARCH="linux_mipsle" ;;
+        x86_64)        ARCH="linux_x86_64" ;;
+        *) echo "Ошибка: неподдерживаемая архитектура $UNAME_M"; exit 1 ;;
+    esac
+    echo "Найдена архитектура: $ARCH"
+
+    echo "3. Скачивание последнего релиза qui с GitHub..."
+    DOWNLOAD_URL=$(curl -sL "https://github.com" | grep "browser_download_url" | grep "${ARCH}\.tar\.gz" | cut -d '"' -f 4 | head -n 1)
+
+    if [ -z "$DOWNLOAD_URL" ]; then
+        echo "Ошибка: не удалось получить ссылку для $ARCH."
+        exit 1
+    fi
+
+    curl -L "$DOWNLOAD_URL" -o /tmp/qui.tar.gz
+
+    echo "4. Распаковка бинарного файла в /opt/bin/..."
+    [ -f /opt/etc/init.d/S99qui ] && /opt/etc/init.d/S99qui stop >/dev/null 2>&1 || true
+    tar -xzf /tmp/qui.tar.gz -C /opt/bin/ qui
+    chmod +x /opt/bin/qui
+    rm -f /tmp/qui.tar.gz
+
+    echo "5. Создание конфигурации в /opt/etc/qui..."
+    mkdir -p /opt/etc/qui
+    if [ ! -f /opt/etc/qui/config.toml ]; then
+        cat << 'CONF' > /opt/etc/qui/config.toml
+host = "0.0.0.0"
+port = 7476
+CONF
+    fi
+
+    echo "6. Настройка автозапуска (/opt/etc/init.d/S99qui)..."
+    cat << 'INIT' > /opt/etc/init.d/S99qui
+#!/bin/sh
+
+ENABLED=yes
+PROCS=qui
+ARGS="serve --config-dir /opt/etc/qui"
+PREARGS=""
+DESC=$PROCS
+PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+. /opt/etc/init.d/rc.func
+INIT
+    chmod +x /opt/etc/init.d/S99qui
+
+    echo "7. Запуск сервиса qui..."
+    /opt/etc/init.d/S99qui start
+
+    ROUTER_IP=$(ip route get 1 2>/dev/null | awk '{print $NF;exit}')
+    [ -z "$ROUTER_IP" ] && ROUTER_IP="IP-вашего-роутера"
+
+    echo "=========================================="
+    echo "Установка завершена! Веб-интерфейс доступен по адресу:"
+    echo "http://${ROUTER_IP}:7476"
+    echo "=========================================="
+}
+
+remove_qui() {
+    echo "=========================================="
+    echo "Полное удаление qui и всех его следов..."
+    echo "=========================================="
+
+    echo "1. Остановка сервиса и процессов..."
+    if [ -f /opt/etc/init.d/S99qui ]; then
+        /opt/etc/init.d/S99qui stop >/dev/null 2>&1 || true
+    fi
+    killall -9 qui >/dev/null 2>&1 || true
+
+    echo "2. Удаление скрипта автозапуска..."
+    rm -f /opt/etc/init.d/S99qui
+
+    echo "3. Удаление исполняемого файла..."
+    rm -f /opt/bin/qui
+
+    echo "4. Удаление конфигурации, базы данных и временных файлов..."
+    rm -rf /opt/etc/qui
+    rm -rf /opt/root/.config/qui
+    rm -rf /root/.config/qui
+    rm -f /tmp/qui.tar.gz
+
+    echo "=========================================="
+    echo "Готово! qui и все его файлы полностью удалены."
+    echo "=========================================="
+}
+
+clear
+echo "=== Управление веб-интерфейсом qui для Entware ==="
+echo "1) Установить (или обновить) qui"
+echo "2) Полностью удалить qui и все его следы"
+echo "0) Выход"
+printf "Выберите пункт [1-2, 0]: "
+read -r CHOICE
+
+case "$CHOICE" in
+    1) install_qui ;;
+    2) remove_qui ;;
+    0) echo "Выход."; exit 0 ;;
+    *) echo "Неверный выбор."; exit 1 ;;
+esac
+EOF
+sh /tmp/qui_manager.sh && rm -f /tmp/qui_manager.sh
