@@ -3236,6 +3236,41 @@ finish_full_setup() {
     offer_delete_backups
 }
 
+qui_manager_path() {
+    if [ -n "${FLASHKEEN_QUI_MANAGER:-}" ] && [ -f "$FLASHKEEN_QUI_MANAGER" ]; then
+        printf '%s\n' "$FLASHKEEN_QUI_MANAGER"
+    elif [ -x /opt/bin/qui-manager.sh ]; then
+        printf '%s\n' "/opt/bin/qui-manager.sh"
+    elif [ -x /opt/bin/qui-manager ]; then
+        printf '%s\n' "/opt/bin/qui-manager"
+    else
+        return 1
+    fi
+}
+
+run_qui_manager() {
+    _manager=$(qui_manager_path) || {
+        qbt_err "Менеджер QUI не найден. Запустите установщик из Flashkeen."
+        return 1
+    }
+    sh "$_manager"
+}
+
+offer_qui_after_install() {
+    _manager=$(qui_manager_path 2>/dev/null) || return 0
+    printf '\n'
+    qbt_info "QUI объединяет несколько qBittorrent в одном веб-интерфейсе и показывает графики скорости."
+    qbt_read "Установить QUI сейчас? [y/N]: "
+    case "$REPLY" in
+        y|Y|д|Д)
+            sh "$_manager" install || qbt_warn "qBittorrent установлен, но установить QUI не удалось."
+            ;;
+        *)
+            qbt_info "Управлять QUI можно позже из меню qBittorrent в Flashkeen."
+            ;;
+    esac
+}
+
 # Согласие на обновление из проверки Flashkeen: только бинарник, без меню и бэкапов.
 run_update_from_prompt() {
     _cur="$1"
@@ -3294,6 +3329,7 @@ existing_install_menu() {
         _act_reinst=""
         _act_restore=""
         _act_ver=""
+        _act_qui=""
         if [ "$_same" -eq 0 ]; then
             _n=$((_n + 1)); _act_update=$_n
         fi
@@ -3303,6 +3339,9 @@ existing_install_menu() {
             _n=$((_n + 1)); _act_restore=$_n
         fi
         _n=$((_n + 1)); _act_ver=$_n
+        if qui_manager_path >/dev/null 2>&1; then
+            _n=$((_n + 1)); _act_qui=$_n
+        fi
 
         if [ "$_have_bak" = "1" ]; then
             qbt_ok "Найдены бэкапы настроек — можно восстановить (пункт ${_act_restore})."
@@ -3315,6 +3354,7 @@ existing_install_menu() {
         echo "  ${_act_reinst}) Переустановить — удалить пакет/конфиги и поставить с нуля"
         [ -n "$_act_restore" ] && echo "  ${_act_restore}) Восстановить бэкап настроек"
         echo "  ${_act_ver}) Выбрать версию"
+        [ -n "$_act_qui" ] && echo "  ${_act_qui}) QUI — установить, удалить или русифицировать"
         echo "  0) Выход"
         echo
         qbt_read "Ваш выбор: "
@@ -3375,6 +3415,10 @@ existing_install_menu() {
                 print_finish
                 return 0
             fi
+            continue
+        fi
+        if [ -n "$_act_qui" ] && [ "$REPLY" = "$_act_qui" ]; then
+            run_qui_manager
             continue
         fi
         qbt_err "Неверный выбор"
@@ -3444,6 +3488,7 @@ main() {
 
     run_install_or_update || exit 1
     finish_full_setup
+    offer_qui_after_install
 }
 
 main "$@"

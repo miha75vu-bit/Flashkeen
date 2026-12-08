@@ -9,6 +9,9 @@
 | `install-ipk-online.sh` | онлайн IPK | Скачивает последний `flashkeen_*.ipk` с GitHub и ставит (`curl \| sh`) |
 | `install-ipk-online-short.sh` | онлайн IPK | **То же самое**, что `install-ipk-online.sh`, но блок для вставки в SSH |
 | `install-ipk-offline.sh` | офлайн IPK | Ищет `*flashkeen*.ipk` в корне дисков и ставит |
+| `qui-manager.sh` | QUI для qBittorrent | Установка/обновление, удаление и установка русифицированной сборки |
+
+`qui-manager.sh` встроен в меню qBittorrent Flashkeen. После первой установки qBittorrent предлагается установить QUI; позднее из меню qBittorrent можно установить, удалить или русифицировать QUI. Русская сборка загружается из проекта `miha75vu-bit/qui-ru-translation`, который автоматически собирает новые upstream-релизы.
 
 ## Связь online и short (IPK с GitHub)
 
