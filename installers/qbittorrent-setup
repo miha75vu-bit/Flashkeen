@@ -1,0 +1,3449 @@
+#!/bin/sh
+# ==============================================================================
+# Установщик / обновлятор qBittorrent-nox для Keenetic + Entware
+# Архитектуры: aarch64 (GitHub userdocs), mips / mipsel (bin.entware.net/test)
+# ==============================================================================
+
+set -u
+
+green="\033[92m"
+red="\033[91m"
+yellow="\033[93m"
+light_blue="\033[96m"
+reset="\033[0m"
+
+BAK_ROOT="/opt/etc/qBittorrent_entware/backups"
+# Описание правила проброса в CLI Keenetic (суффикс !имя)
+PORT_FWD_DESC="Qbittorrent Keenetic"
+# Дефолтный порт WebUI (панель), если не выбран случайный
+WEBUI_DEFAULT_PORT="9080"
+BIN_DIR="/opt/bin"
+INIT_SCRIPT="/opt/etc/init.d/S89qbittorrent"
+WORK_DIR="/opt/tmp/qbt-setup.$$"
+GITHUB_REPO="userdocs/qbittorrent-nox-static"
+GITHUB_API="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
+
+# Основной конфиг Entware (S89: --profile=/opt/etc --configuration=entware)
+CONF_ENTWARE="/opt/etc/qBittorrent_entware/config/qBittorrent.conf"
+# WebUI client data (цветовая схема / плотность) — SpecialFolder::Data
+CLIENTDATA_ENTWARE="/opt/etc/qBittorrent_entware/data/web_clientdata.json"
+# Второй конфиг (часто появляется при запуске от root без --profile)
+CONF_ROOT="/opt/root/.config/qBittorrent/qBittorrent.conf"
+# Штамп версии (на mips --version часто падает Aborted)
+VERSION_STAMP="/opt/etc/qBittorrent_entware/installed_version"
+
+QBT_ARCH=""
+QBT_VERSION=""
+QBT_SOURCE_URL=""
+QBT_ASSET_NAME=""
+QBT_PREAD_PWRITE_SUPPORTED="0"
+SELECTED_IFACE=""
+SELECTED_WAN_ID=""
+SELECTED_LISTEN_PORT=""
+SELECTED_WEBUI_PORT=""
+SELECTED_SAVE_PATH=""
+SELECTED_DISK_IO=""
+SELECTED_DL_LIMIT_KIB=""
+LAN_SUBNET="192.168.1.0/24"
+
+# ------------------------------------------------------------------------------
+# Утилиты
+# ------------------------------------------------------------------------------
+
+qbt_read() {
+    printf '%s' "$1"
+    if [ -c /dev/tty ] 2>/dev/null; then
+        IFS= read -r REPLY < /dev/tty || qbt_interrupt
+    else
+        IFS= read -r REPLY || qbt_interrupt
+    fi
+    REPLY=$(printf '%s' "$REPLY" | tr -d '\r')
+}
+
+qbt_info()  { printf '%b\n' "${light_blue}$*${reset}"; }
+qbt_ok()    { printf '%b\n' "${green}$*${reset}"; }
+qbt_warn()  { printf '%b\n' "${yellow}$*${reset}"; }
+qbt_err()   { printf '%b\n' "${red}$*${reset}"; }
+
+# Сообщение с мигающим «...» пока крутится команда в фоне
+# qbt_run_dots "Распаковываю архив" tar -xzf ...
+qbt_run_dots() {
+    _msg="$1"
+    shift
+    "$@" &
+    _pid=$!
+    _n=0
+    while kill -0 "$_pid" 2>/dev/null; do
+        case $((_n % 4)) in
+            0) _dots="   " ;;
+            1) _dots=".  " ;;
+            2) _dots=".. " ;;
+            3) _dots="..." ;;
+        esac
+        printf '\r%b%s%s%b' "${light_blue}" "$_msg" "$_dots" "${reset}"
+        _n=$((_n + 1))
+        sleep 1
+    done
+    wait "$_pid"
+    _rc=$?
+    printf '\r%b%s...%b\n' "${light_blue}" "$_msg" "${reset}"
+    return "$_rc"
+}
+
+cleanup() {
+    rm -rf "$WORK_DIR" 2>/dev/null || true
+}
+
+qbt_interrupt() {
+    # Выход без pause — Flashkeen сам вернётся в главное меню (код 130)
+    printf '\n'
+    cleanup
+    trap - EXIT INT TERM
+    exit 130
+}
+
+ensure_workdir() {
+    mkdir -p /opt/tmp 2>/dev/null || true
+    if ! mkdir -p "$WORK_DIR" 2>/dev/null; then
+        WORK_DIR="/tmp/qbt-setup.$$"
+        mkdir -p "$WORK_DIR" 2>/dev/null || {
+            qbt_err "Не удалось создать временную папку"
+            exit 1
+        }
+    fi
+}
+
+trap cleanup EXIT
+trap qbt_interrupt INT TERM
+
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+ensure_tools() {
+    if ! need_cmd opkg; then
+        qbt_err "Entware (opkg) не найден. Установите Entware и повторите."
+        exit 1
+    fi
+
+    if ! need_cmd wget && ! need_cmd curl; then
+        qbt_info "Устанавливаю wget-ssl..."
+        opkg update >/dev/null 2>&1 || true
+        opkg install wget-ssl || {
+            qbt_err "Не удалось установить wget-ssl"
+            exit 1
+        }
+    elif ! need_cmd wget; then
+        :
+    else
+        # wget без SSL на части прошивок ломает https
+        if ! wget --help 2>&1 | grep -qE 'https|ssl|openssl' && ! need_cmd curl; then
+            qbt_info "Устанавливаю wget-ssl..."
+            opkg update >/dev/null 2>&1 || true
+            opkg install wget-ssl || true
+        fi
+    fi
+}
+
+download_file() {
+    _url="$1"
+    _out="$2"
+
+    qbt_info "Скачивание: $_url"
+
+    if need_cmd curl; then
+        if curl -fL --connect-timeout 10 -o "$_out" "$_url"; then
+            qbt_ok "  ✓ скачано напрямую (curl)"
+            return 0
+        fi
+    elif need_cmd wget; then
+        if wget -q --timeout=10 -O "$_out" "$_url"; then
+            qbt_ok "  ✓ скачано напрямую (wget)"
+            return 0
+        fi
+    fi
+
+    case "$_url" in
+        *github.com*|*githubusercontent.com*)
+            qbt_warn "Не удалось подключиться к GitHub за 10 секунд."
+            qbt_warn "Добавьте GitHub в список обхода вашего прокси или маршрутизации."
+            ;;
+    esac
+
+    qbt_err "Не удалось скачать файл"
+    return 1
+}
+
+fetch_text() {
+    _url="$1"
+    if need_cmd curl; then
+        curl -fsSL --connect-timeout 10 --max-time 10 "$_url" 2>/dev/null && return 0
+    elif need_cmd wget; then
+        wget -q --timeout=10 -O - "$_url" 2>/dev/null && return 0
+    fi
+    case "$_url" in
+        *github.com*|*githubusercontent.com*)
+            qbt_warn "Не удалось подключиться к GitHub за 10 секунд."
+            qbt_warn "Добавьте GitHub в список обхода вашего прокси или маршрутизации."
+            ;;
+    esac
+    return 1
+}
+
+keenetic_cli() {
+    _cmd="$1"
+    _out=""
+    # Сначала RCI/curl: на части прошивок ndmc -c падает (0xcffd0060 / Cli::Main failed)
+    if need_cmd curl; then
+        _jcmd=$(printf '%s' "$_cmd" | sed 's/\\/\\\\/g;s/"/\\"/g')
+        _out=$(curl -fsS -H "Content-Type: application/json" \
+            -d "[{\"parse\":\"${_jcmd}\"}]" \
+            "http://localhost:79/rci/" 2>/dev/null)
+        _curl_rc=$?
+        if [ "$_curl_rc" -eq 0 ]; then
+            # пустой ответ / [{}] на no/save — норма; ошибки ищем в теле
+            if [ -z "$_out" ] || ! printf '%s' "$_out" | grep -qiE 'error\[[0-9]+\]|argument parse error|failed to initialize|"status"[[:space:]]*:[[:space:]]*"error"|0xcffd|"message"[[:space:]]*:[[:space:]]*"[^"]*fail'; then
+                printf '%s\n' "$_out"
+                return 0
+            fi
+        fi
+    fi
+    if need_cmd ndmc; then
+        if need_cmd timeout; then
+            _out=$(timeout 12 ndmc -c "$_cmd" 2>/dev/null) || _out=""
+        else
+            _out=$(ndmc -c "$_cmd" 2>/dev/null) || _out=""
+        fi
+        if [ -n "$_out" ] && ! printf '%s' "$_out" | grep -qiE 'failed to initialize|0xcffd'; then
+            printf '%s\n' "$_out"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# ------------------------------------------------------------------------------
+# Архитектура
+# ------------------------------------------------------------------------------
+
+normalize_arch() {
+    case "$1" in
+        aarch64*|arm64*|aarch64-*) echo "aarch64" ;;
+        mipsel*|mips64el*)         echo "mipsel" ;;
+        mips*)                     echo "mips" ;;
+        *)                         echo "unknown" ;;
+    esac
+}
+
+detect_arch() {
+    if need_cmd opkg; then
+        while read -r _a _name _p; do
+            [ "$_a" = "arch" ] || continue
+            [ -n "$_name" ] || continue
+            [ "$_name" = "all" ] && continue
+            _n=$(normalize_arch "$_name")
+            [ "$_n" != "unknown" ] && { echo "$_n"; return 0; }
+        done <<EOF
+$(opkg print-architecture 2>/dev/null)
+EOF
+    fi
+
+    _raw=$(uname -m 2>/dev/null)
+    case "$_raw" in
+        aarch64|arm64) echo "aarch64"; return 0 ;;
+        mipsel*|mips64el*) echo "mipsel"; return 0 ;;
+        mips*)
+            for _elf in /bin/busybox /bin/sh /opt/bin/busybox; do
+                [ -f "$_elf" ] || continue
+                _ei=$(od -An -tx1 -j5 -N1 "$_elf" 2>/dev/null | tr -d ' ')
+                case "$_ei" in
+                    01) echo "mipsel"; return 0 ;;
+                    02) echo "mips"; return 0 ;;
+                esac
+            done
+            echo "mips"; return 0
+            ;;
+    esac
+    echo "unknown"
+}
+
+# ------------------------------------------------------------------------------
+# Поиск последней версии
+# ------------------------------------------------------------------------------
+
+resolve_latest_github() {
+    # $1 = asset prefix: aarch64
+    _prefix="$1"
+    _json=$(fetch_text "$GITHUB_API") || return 1
+    [ -n "$_json" ] || return 1
+
+    _tag=$(printf '%s' "$_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+    [ -n "$_tag" ] || return 1
+
+    _asset=$(printf '%s' "$_json" | tr '{' '\n' | grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*qbittorrent-nox"' | \
+        sed 's/.*"name"[[:space:]]*:[[:space:]]*"//;s/"$//' | grep "^${_prefix}-qbittorrent-nox$" | head -n1)
+    [ -n "$_asset" ] || _asset="${_prefix}-qbittorrent-nox"
+
+    QBT_VERSION=$(printf '%s' "$_tag" | sed 's/^release-//;s/_v.*//')
+    QBT_ASSET_NAME="$_asset"
+    QBT_SOURCE_URL="https://github.com/${GITHUB_REPO}/releases/download/${_tag}/${_asset}"
+    case "$_tag" in
+        *_v2.1*) QBT_PREAD_PWRITE_SUPPORTED="1" ;;
+        *) QBT_PREAD_PWRITE_SUPPORTED="0" ;;
+    esac
+    return 0
+}
+
+resolve_latest_entware_mips() {
+    # $1 = mips | mipsel
+    _arch="$1"
+    if [ "$_arch" = "mipsel" ]; then
+        _base="https://bin.entware.net/mipselsf-k3.4/test"
+        _suf="mipsel"
+    else
+        _base="https://bin.entware.net/mipssf-k3.4/test"
+        _suf="mips"
+    fi
+
+    _html=$(fetch_text "${_base}/") || return 1
+    _file=$(printf '%s' "$_html" | grep -oE "qbittorrent-[0-9][^\"'<> ]*_${_suf}\\.tar\\.gz" | \
+        sort -t. -k1,1 -k2,2n -k3,3n | tail -n1)
+    [ -n "$_file" ] || return 1
+
+    QBT_VERSION=$(printf '%s' "$_file" | sed -n "s/^qbittorrent-\\(.*\\)_${_suf}\\.tar\\.gz$/\\1/p")
+    QBT_ASSET_NAME="$_file"
+    QBT_SOURCE_URL="${_base}/${_file}"
+    QBT_PREAD_PWRITE_SUPPORTED="0"
+    return 0
+}
+
+resolve_latest() {
+    case "$QBT_ARCH" in
+        aarch64)
+            resolve_latest_github "aarch64" || return 1
+            ;;
+        mips|mipsel)
+            resolve_latest_entware_mips "$QBT_ARCH" || return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Кэш списка версий: all-versions.txt (по строке) + ver-meta.txt (ver|tag|asset для GitHub)
+qbt_versions_cache_all()  { printf '%s\n' "${WORK_DIR}/qbt-all-versions.txt"; }
+qbt_versions_cache_meta() { printf '%s\n' "${WORK_DIR}/qbt-ver-meta.txt"; }
+
+# X[.Y[.Z]] от новых к старым (stdin→stdout). Ascending sort + reverse — надёжнее, чем -k…nr на busybox.
+qbt_sort_versions_desc() {
+    sort -t. -k1,1n -k2,2n -k3,3n 2>/dev/null | awk '{ a[n++] = $0 } END { while (n > 0) print a[--n] }'
+}
+
+qbt_entware_base_and_suf() {
+    if [ "$QBT_ARCH" = "mipsel" ]; then
+        QBT_EW_BASE="https://bin.entware.net/mipselsf-k3.4/test"
+        QBT_EW_SUF="mipsel"
+    else
+        QBT_EW_BASE="https://bin.entware.net/mipssf-k3.4/test"
+        QBT_EW_SUF="mips"
+    fi
+}
+
+# Один сетевой запрос → кэш. Повторно не качаем.
+qbt_ensure_version_cache() {
+    ensure_workdir
+    _all=$(qbt_versions_cache_all)
+    _meta=$(qbt_versions_cache_meta)
+    if [ -s "$_all" ]; then
+        return 0
+    fi
+    qbt_info "Загружаю список доступных версий..."
+    : > "$_all"
+    : > "$_meta"
+    case "$QBT_ARCH" in
+        mips|mipsel)
+            qbt_entware_base_and_suf
+            _html=$(fetch_text "${QBT_EW_BASE}/") || {
+                qbt_err "Не удалось получить список с Entware"
+                return 1
+            }
+            printf '%s' "$_html" | grep -oE "qbittorrent-[0-9]+\\.[0-9]+\\.[0-9]+_${QBT_EW_SUF}\\.tar\\.gz" \
+                | sed "s/^qbittorrent-//;s/_${QBT_EW_SUF}\\.tar\\.gz$//" \
+                | awk 'NF && !seen[$0]++' \
+                | qbt_sort_versions_desc > "$_all"
+            ;;
+        aarch64)
+            _json=$(fetch_text "https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100") || {
+                qbt_err "Не удалось получить список релизов GitHub"
+                return 1
+            }
+            _tags="$WORK_DIR/qbt-tags.txt"
+            # Только стабильные релизы (не prerelease/draft). У одной версии qBit
+            # на странице GitHub часто есть и пререлиз с тем же номером — их не берём.
+            # /releases/latest для «последней» так же отдаёт только stable.
+            : > "$_tags"
+            printf '%s' "$_json" | tr '{' '\n' | while IFS= read -r _chunk; do
+                printf '%s' "$_chunk" | grep -q '"tag_name"' || continue
+                printf '%s' "$_chunk" | grep -q '"prerelease"[[:space:]]*:[[:space:]]*true' && continue
+                printf '%s' "$_chunk" | grep -q '"draft"[[:space:]]*:[[:space:]]*true' && continue
+                _tag=$(printf '%s' "$_chunk" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+                [ -n "$_tag" ] || continue
+                printf '%s\n' "$_tag"
+            done > "$_tags"
+            # новее → раньше в API; для каждой qBit-версии берём первый стабильный тег
+            while IFS= read -r _tag; do
+                [ -n "$_tag" ] || continue
+                _ver=$(printf '%s' "$_tag" | sed -n 's/^release-\([0-9][0-9.]*\)_v.*/\1/p')
+                [ -n "$_ver" ] || continue
+                if ! grep -qxF "$_ver" "$_all" 2>/dev/null; then
+                    printf '%s\n' "$_ver" >> "$_all"
+                    printf '%s|%s|aarch64-qbittorrent-nox\n' "$_ver" "$_tag" >> "$_meta"
+                fi
+            done < "$_tags"
+            if [ -s "$_all" ]; then
+                _sorted="$WORK_DIR/qbt-all-versions.sorted"
+                qbt_sort_versions_desc < "$_all" > "$_sorted" && mv -f "$_sorted" "$_all"
+            fi
+            ;;
+        *)
+            qbt_err "Архитектура не поддерживает выбор версии"
+            return 1
+            ;;
+    esac
+    if ! [ -s "$_all" ]; then
+        qbt_err "Список версий пуст"
+        return 1
+    fi
+    return 0
+}
+
+resolve_specific_version() {
+    _ver="$1"
+    [ -n "$_ver" ] || return 1
+    case "$QBT_ARCH" in
+        mips|mipsel)
+            qbt_entware_base_and_suf
+            QBT_VERSION="$_ver"
+            QBT_ASSET_NAME="qbittorrent-${_ver}_${QBT_EW_SUF}.tar.gz"
+            QBT_SOURCE_URL="${QBT_EW_BASE}/${QBT_ASSET_NAME}"
+            QBT_PREAD_PWRITE_SUPPORTED="0"
+            ;;
+        aarch64)
+            _meta=$(qbt_versions_cache_meta)
+            _line=$(grep "^${_ver}|" "$_meta" 2>/dev/null | head -n1)
+            [ -n "$_line" ] || return 1
+            _tag=$(printf '%s' "$_line" | cut -d'|' -f2)
+            _asset=$(printf '%s' "$_line" | cut -d'|' -f3)
+            [ -n "$_asset" ] || _asset="aarch64-qbittorrent-nox"
+            QBT_VERSION="$_ver"
+            QBT_ASSET_NAME="$_asset"
+            QBT_SOURCE_URL="https://github.com/${GITHUB_REPO}/releases/download/${_tag}/${_asset}"
+            case "$_tag" in
+                *_v2.1*) QBT_PREAD_PWRITE_SUPPORTED="1" ;;
+                *) QBT_PREAD_PWRITE_SUPPORTED="0" ;;
+            esac
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Уникальные X.Y для мажора M (из кэша), новые → старые
+qbt_cache_minors_for_major() {
+    _maj="$1"
+    _all=$(qbt_versions_cache_all)
+    awk -F. -v m="$_maj" '$1==m { print $1 "." $2 }' "$_all" | awk '!seen[$0]++' | qbt_sort_versions_desc
+}
+
+# Патчи X.Y.Z для минора X.Y, новые → старые
+qbt_cache_patches_for_minor() {
+    _xy="$1"
+    _all=$(qbt_versions_cache_all)
+    awk -F. -v xy="$_xy" '($1 "." $2)==xy { print $0 }' "$_all" | qbt_sort_versions_desc
+}
+
+qbt_install_selected_version() {
+    _ver="$1"
+    resolve_specific_version "$_ver" || {
+        qbt_err "Не удалось собрать URL для $_ver"
+        return 1
+    }
+    qbt_info "Ставлю qBittorrent $_ver..."
+    run_update_only || return 1
+    return 0
+}
+
+# Выбор патча внутри X.Y (данные уже в кэше — без сети)
+qbt_menu_pick_patch() {
+    _xy="$1"
+    _list="$WORK_DIR/qbt-patches.txt"
+    qbt_cache_patches_for_minor "$_xy" > "$_list"
+    if ! [ -s "$_list" ]; then
+        qbt_warn "Нет сборок ${_xy}.x"
+        return 1
+    fi
+    while true; do
+        printf '\n'
+        qbt_info "=== ${_xy}.x ==="
+        _i=0
+        _cur_inst=$(installed_version 2>/dev/null || true)
+        while IFS= read -r _v; do
+            [ -n "$_v" ] || continue
+            _i=$((_i + 1))
+            if [ -n "$_cur_inst" ] && version_eq "$_v" "$_cur_inst" 2>/dev/null; then
+                printf '  %2d) %s  (текущая)\n' "$_i" "$_v"
+            else
+                printf '  %2d) %s\n' "$_i" "$_v"
+            fi
+            eval "QBT_PATCH_${_i}=\"$_v\""
+        done < "$_list"
+        echo
+        echo "  0) Назад"
+        echo
+        qbt_read "Версия: "
+        case "$REPLY" in
+            0|"") return 1 ;;
+            *[!0-9]*) qbt_err "Неверный выбор" ;;
+            *)
+                eval "_pick=\$QBT_PATCH_${REPLY}"
+                if [ -z "$_pick" ]; then
+                    qbt_err "Неверный выбор"
+                    continue
+                fi
+                qbt_install_selected_version "$_pick" && return 0
+                ;;
+        esac
+    done
+}
+
+# Миноры внутри мажора (4.x.x → 4.9.x …)
+qbt_menu_pick_minor() {
+    _maj="$1"
+    _list="$WORK_DIR/qbt-minors.txt"
+    qbt_cache_minors_for_major "$_maj" > "$_list"
+    if ! [ -s "$_list" ]; then
+        qbt_warn "Нет сборок ${_maj}.x.x"
+        return 1
+    fi
+    while true; do
+        printf '\n'
+        qbt_info "=== ${_maj}.x.x ==="
+        _i=0
+        while IFS= read -r _xy; do
+            [ -n "$_xy" ] || continue
+            _i=$((_i + 1))
+            printf '  %2d) %s.x\n' "$_i" "$_xy"
+            eval "QBT_MINOR_${_i}=\"$_xy\""
+        done < "$_list"
+        echo
+        echo "  0) Назад"
+        echo
+        qbt_read "Серия: "
+        case "$REPLY" in
+            0|"") return 1 ;;
+            *[!0-9]*) qbt_err "Неверный выбор" ;;
+            *)
+                eval "_xy=\$QBT_MINOR_${REPLY}"
+                if [ -z "$_xy" ]; then
+                    qbt_err "Неверный выбор"
+                    continue
+                fi
+                # патчи только для открытой серии
+                qbt_menu_pick_patch "$_xy" && return 0
+                ;;
+        esac
+    done
+}
+
+# Корень: мажоры 5.x.x → 4.x.x → … (≥3); дальше миноры, затем патчи
+choose_qbt_version_menu() {
+    qbt_ensure_version_cache || return 1
+    _all=$(qbt_versions_cache_all)
+
+    while true; do
+        printf '\n'
+        qbt_info "=== Выбрать версию qBittorrent ==="
+        _majors="$WORK_DIR/qbt-root-majors.txt"
+        # уникальные мажоры из кэша, новые → старые, не ниже 3
+        awk -F. '$1 ~ /^[0-9]+$/ && ($1 + 0) >= 3 { print $1 + 0 }' "$_all" \
+            | awk '!seen[$0]++' \
+            | sort -n \
+            | awk '{ a[n++] = $0 } END { while (n > 0) print a[--n] }' > "$_majors"
+
+        _i=0
+        while IFS= read -r _maj; do
+            [ -n "$_maj" ] || continue
+            _i=$((_i + 1))
+            printf '  %2d) %s.x.x\n' "$_i" "$_maj"
+            eval "QBT_ROOT_KEY_${_i}=\"$_maj\""
+        done < "$_majors"
+        if [ "$_i" -eq 0 ]; then
+            qbt_err "Нечего выбирать"
+            return 1
+        fi
+        echo
+        echo "  0) Назад"
+        echo
+        qbt_read "Серия: "
+        case "$REPLY" in
+            0|"") return 1 ;;
+            *[!0-9]*) qbt_err "Неверный выбор" ;;
+            *)
+                eval "_key=\$QBT_ROOT_KEY_${REPLY}"
+                if [ -z "$_key" ]; then
+                    qbt_err "Неверный выбор"
+                    continue
+                fi
+                qbt_menu_pick_minor "$_key" && return 0
+                ;;
+        esac
+    done
+}
+
+qbt_write_version_stamp() {
+    _v="$1"
+    [ -n "$_v" ] || return 0
+    mkdir -p "$(dirname "$VERSION_STAMP")" 2>/dev/null || true
+    printf '%s\n' "$_v" > "$VERSION_STAMP" 2>/dev/null || true
+}
+
+# Кандидаты версий, вшитые в бинарник (строки «qBittorrent vX.Y.Z»)
+qbt_versions_in_binary() {
+    _bin="$1"
+    [ -f "$_bin" ] || return 1
+    grep -aaoE 'qBittorrent v[0-9]+\.[0-9]+\.[0-9]+' "$_bin" 2>/dev/null \
+        | sed 's/^qBittorrent v//' | tr -d '\r' | awk 'NF && !seen[$0]++'
+}
+
+# Лучшая версия из списка: совпадение с QBT_VERSION, иначе максимальная x.y.z
+qbt_pick_best_version() {
+    _best=""
+    _have_target=0
+    if [ -n "${QBT_VERSION:-}" ]; then
+        _have_target=1
+    fi
+    while IFS= read -r _v || [ -n "$_v" ]; do
+        [ -n "$_v" ] || continue
+        case "$_v" in
+            *[!0-9.]*|'') continue ;;
+        esac
+        if [ "$_have_target" -eq 1 ] && [ "$_v" = "$QBT_VERSION" ]; then
+            printf '%s\n' "$_v"
+            return 0
+        fi
+        if [ -z "$_best" ]; then
+            _best="$_v"
+        elif version_ge "$_v" "$_best" 2>/dev/null; then
+            _best="$_v"
+        fi
+    done
+    [ -n "$_best" ] && printf '%s\n' "$_best"
+}
+
+# Версию НЕ спрашиваем через --version: на mips бинарник часто делает SIGABRT
+# и ash печатает «Aborted» даже с редиректами. Только штамп + строки в файле.
+installed_version() {
+    _bin=""
+    if [ -x "$BIN_DIR/qbittorrent-nox" ]; then
+        _bin="$BIN_DIR/qbittorrent-nox"
+    elif need_cmd qbittorrent-nox; then
+        _bin=$(command -v qbittorrent-nox)
+    fi
+    [ -n "$_bin" ] || { echo ""; return 1; }
+
+    _bin_ver=""
+    _bin_ver=$(qbt_versions_in_binary "$_bin" | qbt_pick_best_version)
+
+    _stamp=""
+    if [ -f "$VERSION_STAMP" ]; then
+        _stamp=$(tr -d '\r\n' < "$VERSION_STAMP" 2>/dev/null)
+    fi
+
+    _ver=""
+    if [ -n "$_bin_ver" ]; then
+        _ver="$_bin_ver"
+        if [ -z "$_stamp" ] || [ "$_stamp" != "$_ver" ]; then
+            qbt_write_version_stamp "$_ver"
+        fi
+    elif [ -n "$_stamp" ]; then
+        _ver="$_stamp"
+    fi
+
+    if [ -n "$_ver" ]; then
+        printf '%s\n' "$_ver"
+        return 0
+    fi
+    echo ""
+    return 1
+}
+
+version_ge() {
+    # true если $1 >= $2 (простые x.y.z)
+    awk -v a="$1" -v b="$2" 'BEGIN{
+        n=split(a,A,"."); m=split(b,B,".");
+        for(i=1;i<=(n>m?n:m);i++){
+            x=(i in A)?A[i]+0:0; y=(i in B)?B[i]+0:0;
+            if(x>y) exit 0; if(x<y) exit 1;
+        }
+        exit 0
+    }'
+}
+
+version_eq() {
+    # true если $1 == $2 по числам (игнор мусора в строке)
+    _a=$(printf '%s' "$1" | sed 's/[^0-9.].*//;s/[[:space:]]//g')
+    _b=$(printf '%s' "$2" | sed 's/[^0-9.].*//;s/[[:space:]]//g')
+    [ -n "$_a" ] && [ -n "$_b" ] || return 1
+    version_ge "$_a" "$_b" && version_ge "$_b" "$_a"
+}
+
+# ------------------------------------------------------------------------------
+# Остановка / запуск
+# ------------------------------------------------------------------------------
+
+qbt_is_running() {
+    pidof qbittorrent-nox >/dev/null 2>&1
+}
+
+stop_qbt() {
+    # Канон: /opt/etc/init.d/S89qbittorrent stop
+    # S89 stop часто зависает на «Shutting down…» — гоняем в фоне, через 7 с kill -9
+    if [ ! -x "$INIT_SCRIPT" ]; then
+        qbt_is_running || return 0
+        qbt_warn "Init-скрипт не найден — kill -9"
+        _pids=$(pidof qbittorrent-nox 2>/dev/null || true)
+        [ -n "$_pids" ] && kill -9 $_pids 2>/dev/null || true
+        return 0
+    fi
+    if ! qbt_is_running; then
+        "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+        return 0
+    fi
+    qbt_info "Останавливаю qBittorrent..."
+    "$INIT_SCRIPT" stop &
+    _spid=$!
+    # Ровно до 7 полных секунд ждём штатную остановку
+    _i=0
+    while [ "$_i" -lt 7 ]; do
+        qbt_is_running || break
+        sleep 1
+        _i=$((_i + 1))
+    done
+    if qbt_is_running; then
+        qbt_warn "Не остановился за 7 с — kill -9"
+        _pids=$(pidof qbittorrent-nox 2>/dev/null || true)
+        [ -n "$_pids" ] && kill -9 $_pids 2>/dev/null || true
+        sleep 1
+    fi
+    wait "$_spid" 2>/dev/null || true
+}
+
+# Дождаться полной остановки (после stop_qbt)
+qbt_wait_stopped() {
+    _n=0
+    while qbt_is_running; do
+        _n=$((_n + 1))
+        [ "$_n" -gt 5 ] && break
+        sleep 1
+    done
+    if qbt_is_running; then
+        qbt_err "qBittorrent всё ещё работает — правки конфига могут быть затёрты"
+        return 1
+    fi
+    return 0
+}
+
+start_qbt() {
+    # Канон: /opt/etc/init.d/S89qbittorrent start
+    qbt_info "Запускаю qBittorrent..."
+    if [ -x "$INIT_SCRIPT" ]; then
+        "$INIT_SCRIPT" start || {
+            qbt_err "Не удалось запустить через $INIT_SCRIPT"
+            return 1
+        }
+    else
+        qbt_warn "Init-скрипт не найден — запускаю вручную..."
+        mkdir -p /opt/etc/qBittorrent_entware/config
+        _wp=$(webui_port_from_conf)
+        "$BIN_DIR/qbittorrent-nox" --webui-port="${_wp}" --profile=/opt/etc --configuration=entware -d || return 1
+    fi
+    sleep 1
+    if qbt_is_running; then
+        qbt_ok "qBittorrent запущен"
+        return 0
+    fi
+    qbt_err "Процесс qbittorrent-nox не обнаружен после старта"
+    return 1
+}
+
+ensure_base_package() {
+    # Не ставим opkg-пакет qbittorrent (4.6.7 + Qt) — бинарник берём из test/GitHub.
+    # Если старый пакет уже стоит — снимаем, чтобы не мешал версии из test/.
+    if opkg list-installed 2>/dev/null | grep -q '^qbittorrent '; then
+        qbt_info "Удаляю opkg-пакет qbittorrent (стабильный фид) — будет бинарник из источника выше..."
+        stop_qbt 2>/dev/null || true
+        opkg remove --autoremove qbittorrent >/dev/null 2>&1 || opkg remove qbittorrent >/dev/null 2>&1 || true
+    fi
+    mkdir -p /opt/etc/init.d /opt/etc/qBittorrent_entware/config
+    if [ -x "$INIT_SCRIPT" ]; then
+        return 0
+    fi
+    qbt_info "Создаю init-скрипт S89qbittorrent..."
+    cat > "$INIT_SCRIPT" <<'EOF'
+#!/bin/sh
+
+ENABLED=yes
+PROCS=qbittorrent-nox
+ARGS="--webui-port=9080 --profile=/opt/etc --configuration=entware -d"
+PREARGS=""
+DESC=$PROCS
+PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=en_US.UTF-8
+
+. /opt/etc/init.d/rc.func
+EOF
+    chmod +x "$INIT_SCRIPT"
+    qbt_ok "Init-скрипт: $INIT_SCRIPT"
+}
+
+# ------------------------------------------------------------------------------
+# Установка бинарника
+# ------------------------------------------------------------------------------
+
+install_binary() {
+    mkdir -p "$BIN_DIR"
+    ensure_workdir
+    _dl="$WORK_DIR/download.bin"
+
+    download_file "$QBT_SOURCE_URL" "$_dl" || return 1
+
+    case "$QBT_ASSET_NAME" in
+        *.tar.gz)
+            qbt_run_dots "Распаковываю архив" tar -xzf "$_dl" -C "$WORK_DIR" || {
+                qbt_err "Не удалось распаковать архив"
+                return 1
+            }
+            qbt_ok "Архив распакован"
+            _src=""
+            for _cand in "$WORK_DIR/qbittorrent-nox" "$WORK_DIR"/*/qbittorrent-nox; do
+                [ -f "$_cand" ] || continue
+                _src="$_cand"
+                break
+            done
+            [ -n "$_src" ] || {
+                qbt_err "В архиве нет qbittorrent-nox"
+                return 1
+            }
+            ;;
+        *)
+            qbt_info "Бинарник без архива — копирую как есть"
+            _src="$_dl"
+            ;;
+    esac
+
+    # Бэкап текущего бинарника
+    if [ -e "$BIN_DIR/qbittorrent-nox" ] || [ -L "$BIN_DIR/qbittorrent-nox" ]; then
+        if [ ! -e "$BIN_DIR/qbittorrent-nox-original" ] && [ ! -L "$BIN_DIR/qbittorrent-nox-original" ]; then
+            qbt_info "Сохраняю старый бинарник как qbittorrent-nox-original..."
+            mv "$BIN_DIR/qbittorrent-nox" "$BIN_DIR/qbittorrent-nox-original" 2>/dev/null || true
+            qbt_ok "Старый бинарник сохранён"
+        else
+            rm -f "$BIN_DIR/qbittorrent-nox"
+        fi
+    fi
+
+    # Удалить старые arch-specific имена
+    rm -f "$BIN_DIR/aarch64-qbittorrent-nox" \
+          "$BIN_DIR/mipsel-qbittorrent-nox" \
+          "$BIN_DIR/mips-qbittorrent-nox" 2>/dev/null || true
+
+    qbt_info "Копирую бинарник в $BIN_DIR..."
+    case "$QBT_ARCH" in
+        aarch64)
+            _named="$BIN_DIR/aarch64-qbittorrent-nox"
+            cp -f "$_src" "$_named"
+            chmod +x "$_named"
+            ln -sfn "./aarch64-qbittorrent-nox" "$BIN_DIR/qbittorrent-nox"
+            ;;
+        *)
+            cp -f "$_src" "$BIN_DIR/qbittorrent-nox"
+            chmod +x "$BIN_DIR/qbittorrent-nox"
+            ;;
+    esac
+
+    if [ ! -x "$BIN_DIR/qbittorrent-nox" ]; then
+        qbt_err "Бинарник не установлен"
+        return 1
+    fi
+    qbt_ok "Файл на месте: $BIN_DIR/qbittorrent-nox"
+
+    qbt_write_version_stamp "$QBT_VERSION"
+    _ver=$(installed_version 2>/dev/null || true)
+    if [ -n "$_ver" ]; then
+        qbt_ok "Установлено: $_ver"
+    else
+        qbt_ok "Бинарник скопирован (ожидается $QBT_VERSION)"
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------------------------
+# Дружественные пути (Entware-имя / относительный путь)
+# ------------------------------------------------------------------------------
+
+entware_share_name() {
+    # Только метка раздела (Entware SSD), без UUID/устройства
+    _dev=$(df -P /opt 2>/dev/null | awk 'NR==2 {print $1}')
+    _label=""
+    if [ -n "$_dev" ] && need_cmd blkid; then
+        _raw=$(blkid "$_dev" 2>/dev/null | tr -d '\r')
+        _label=$(printf '%s' "$_raw" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | head -n1)
+        [ -n "$_label" ] || _label=$(blkid -s LABEL -o value "$_dev" 2>/dev/null | head -n1 | tr -d '\r')
+    fi
+    # Отсечь мусор вида "/dev/sdb2: LABEL=..."
+    case "$_label" in
+        *LABEL=*|*UUID=*|/dev/*|*"="*)
+            _label=$(printf '%s' "$_label" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p')
+            ;;
+    esac
+    case "$_label" in
+        ''|/dev/*|*':'*|*'='*)
+            _mp=$(df -P /opt 2>/dev/null | awk 'NR==2 {print $6}')
+            _bn=$(basename "${_mp:-}")
+            case "$_bn" in
+                ''|tmp|mnt|opt) _label="Entware" ;;
+                *) _label="$_bn" ;;
+            esac
+            ;;
+    esac
+    [ -n "$_label" ] || _label="Entware"
+    printf '%s' "$_label"
+}
+
+friendly_path() {
+    # Вид: Entware SSD/etc/qBittorrent_entware/config/qBittorrent.conf
+    _path="$1"
+    _share=$(entware_share_name)
+    case "$_path" in
+        /opt/*)
+            printf '%s/%s' "$_share" "${_path#/opt/}"
+            ;;
+        /tmp/mnt/*)
+            _rest="${_path#/tmp/mnt/}"
+            printf '%s' "$_rest"
+            ;;
+        /mnt/*)
+            printf '%s' "${_path#/mnt/}"
+            ;;
+        *)
+            printf '%s' "$_path"
+            ;;
+    esac
+}
+
+# ------------------------------------------------------------------------------
+# Конфиг: бэкап и правка ключей
+# ------------------------------------------------------------------------------
+
+list_conf_files() {
+    for _c in "$CONF_ENTWARE" "$CONF_ROOT"; do
+        [ -f "$_c" ] && printf '%s\n' "$_c"
+    done
+    # На случай нестандартных имён
+    for _c in \
+        /opt/etc/qBittorrent_entware/config/Config \
+        /opt/etc/qBittorrent/config/qBittorrent.conf
+    do
+        [ -f "$_c" ] || continue
+        case "$_c" in
+            "$CONF_ENTWARE"|"$CONF_ROOT") continue ;;
+        esac
+        printf '%s\n' "$_c"
+    done
+}
+
+backup_configs() {
+    mkdir -p "$BAK_ROOT"
+    BACKUP_DIR="$BAK_ROOT"
+    : > "$BACKUP_DIR/manifest.txt"
+    BACKUP_NAMES=""
+    _n=0
+    for _c in $(list_conf_files); do
+        _n=$((_n + 1))
+        _base=$(basename "$_c")
+        # 1 → qBittorrent.conf.bac , 2 → qBittorrent.conf.2bac
+        if [ "$_n" -eq 1 ]; then
+            _name="${_base}.bac"
+        else
+            _name="${_base}.${_n}bac"
+        fi
+        cp -f "$_c" "$BACKUP_DIR/$_name" 2>/dev/null || true
+        printf '%s|%s\n' "$_name" "$_c" >> "$BACKUP_DIR/manifest.txt"
+        BACKUP_NAMES="${BACKUP_NAMES}${BACKUP_NAMES:+ }${_name}"
+    done
+    if [ "$_n" -eq 0 ]; then
+        qbt_warn "Конфиги ещё не созданы — бэкап не нужен (будут созданы при первом запуске)"
+        BACKUP_DIR=""
+        BACKUP_NAMES=""
+        return 0
+    fi
+
+    echo
+    echo "Бэкап конфигов:"
+    _i=0
+    while IFS='|' read -r _name _dest; do
+        [ -n "$_dest" ] || continue
+        _i=$((_i + 1))
+        echo "${_i}: $(friendly_path "$_dest")"
+        echo
+    done < "$BACKUP_DIR/manifest.txt"
+    echo "Папка бэкапа: $(friendly_path "$BAK_ROOT")/"
+    echo "$BACKUP_NAMES"
+}
+
+# Список наборов бэкапов: текущая папка backups/ (*.bac) + старые qbt-conf-*
+list_backup_dirs() {
+    if ls "$BAK_ROOT"/*.bac >/dev/null 2>&1 || [ -f "$BAK_ROOT/manifest.txt" ]; then
+        printf '%s\n' "$BAK_ROOT"
+    fi
+    for _d in "$BAK_ROOT"/qbt-conf-* /opt/tmp/qbt-backups-kept-*/qbt-conf-* /opt/tmp/qbt-backups-kept-*; do
+        [ -d "$_d" ] || continue
+        [ "$_d" = "$BAK_ROOT" ] && continue
+        if [ -f "$_d/manifest.txt" ] || ls "$_d"/*.bac "$_d"/*qBittorrent.conf "$_d"/*Config >/dev/null 2>&1; then
+            printf '%s\n' "$_d"
+        fi
+    done
+}
+
+has_backups() {
+    ls "$BAK_ROOT"/*.bac >/dev/null 2>&1 && return 0
+    list_backup_dirs | grep -q .
+}
+
+guess_restore_path() {
+    # эвристика для бэкапов без manifest
+    _name="$1"
+    case "$_name" in
+        qBittorrent.conf.bac|*.conf.bac)
+            printf '%s\n' "$CONF_ENTWARE" ;;
+        qBittorrent.conf.2bac|*.conf.2bac)
+            printf '%s\n' "$CONF_ROOT" ;;
+        *_opt_etc_qBittorrent_entware_config__qBittorrent.conf|*qBittorrent_entware*qBittorrent.conf)
+            printf '%s\n' "$CONF_ENTWARE" ;;
+        *_opt_root_.config_qBittorrent__qBittorrent.conf|*root*.config*qBittorrent.conf)
+            printf '%s\n' "$CONF_ROOT" ;;
+        *__Config|*qBittorrent_entware*Config)
+            printf '%s\n' "/opt/etc/qBittorrent_entware/config/Config" ;;
+        *)
+            printf '\n' ;;
+    esac
+}
+
+restore_backup_dir() {
+    _bak="$1"
+    [ -d "$_bak" ] || { qbt_err "Бэкап не найден: $_bak"; return 1; }
+
+    stop_qbt
+    _restored=0
+
+    if [ -f "$_bak/manifest.txt" ]; then
+        while IFS='|' read -r _name _dest; do
+            [ -n "$_name" ] && [ -n "$_dest" ] || continue
+            [ -f "$_bak/$_name" ] || continue
+            mkdir -p "$(dirname "$_dest")"
+            cp -f "$_bak/$_name" "$_dest"
+            qbt_ok "Восстановлено: $(friendly_path "$_dest")"
+            _restored=$((_restored + 1))
+        done < "$_bak/manifest.txt"
+    else
+        for _f in "$_bak"/*; do
+            [ -f "$_f" ] || continue
+            _bn=$(basename "$_f")
+            [ "$_bn" = "manifest.txt" ] && continue
+            _dest=$(guess_restore_path "$_bn")
+            [ -n "$_dest" ] || {
+                qbt_warn "Пропуск (неизвестный файл): $_bn"
+                continue
+            }
+            mkdir -p "$(dirname "$_dest")"
+            cp -f "$_f" "$_dest"
+            qbt_ok "Восстановлено: $(friendly_path "$_dest")"
+            _restored=$((_restored + 1))
+        done
+    fi
+
+    if [ "$_restored" -eq 0 ]; then
+        qbt_err "В бэкапе нечего восстанавливать"
+        return 1
+    fi
+
+    start_qbt || true
+    qbt_ok "Восстановление из бэкапа завершено ($_restored файл(ов))"
+    return 0
+}
+
+choose_and_restore_backup() {
+    ensure_workdir
+    _list="$WORK_DIR/backups.txt"
+    : > "$_list"
+    _idx=0
+    for _d in $(list_backup_dirs); do
+        _idx=$((_idx + 1))
+        printf '%s\n' "$_d" >> "$_list"
+        _names=""
+        for _f in "$_d"/*.bac; do
+            [ -f "$_f" ] || continue
+            _names="${_names}${_names:+ }$(basename "$_f")"
+        done
+        if [ -z "$_names" ]; then
+            for _f in "$_d"/*qBittorrent.conf "$_d"/*Config; do
+                [ -f "$_f" ] || continue
+                _names="${_names}${_names:+ }$(basename "$_f")"
+            done
+        fi
+        printf '  %2d) %s/\n' "$_idx" "$(friendly_path "$_d")"
+        printf '      %s\n' "${_names:-файлы бэкапа}"
+        eval "BAK_$_idx=\"$_d\""
+    done
+    _bak_count="$_idx"
+
+    if [ "$_bak_count" -eq 0 ]; then
+        qbt_warn "Бэкапы не найдены"
+        return 1
+    fi
+
+    echo
+    echo "  0) Отмена"
+    echo
+    qbt_read "Номер бэкапа для восстановления: "
+    case "$REPLY" in
+        0|"")
+            qbt_info "Отменено."
+            return 1
+            ;;
+        *)
+            if [ "$REPLY" -ge 1 ] 2>/dev/null && [ "$REPLY" -le "$_bak_count" ] 2>/dev/null; then
+                eval "_sel=\$BAK_${REPLY}"
+                printf '\n'
+                qbt_warn "Текущие конфиги будут перезаписаны из бэкапа."
+                qbt_read "Восстановить? [y/N]: "
+                case "$REPLY" in
+                    y|Y|д|Д)
+                        restore_backup_dir "$_sel"
+                        return $?
+                        ;;
+                    *)
+                        qbt_info "Отменено."
+                        return 1
+                        ;;
+                esac
+            else
+                qbt_err "Неверный выбор"
+                return 1
+            fi
+            ;;
+    esac
+}
+
+# Формат qBittorrent.conf зависит от версии qBit:
+#   old (< 5.3.0) — WebUI\* в [Preferences], дубли Connection\Interface*, Downloads\SavePath, *\UPnP;
+#   new (≥ 5.3.0) — раздел [WebUI] с ключами без префикса (Port, LocalHostAuth…),
+#                   устаревшие дубли миграция qBit удаляет, UPnP — [Network] PortForwardingEnabled.
+QBT_CONF_NEW_MIN="5.3.0"
+QBT_CONF_LAYOUT="old"
+
+# $1 — версия, под которую настраиваем (пусто → установленная; не определена → по файлу).
+qbt_set_conf_layout() {
+    _lv="${1:-}"
+    [ -n "$_lv" ] || _lv=$(installed_version 2>/dev/null || true)
+    QBT_CONF_LAYOUT="old"
+    if [ -n "$_lv" ]; then
+        version_ge "$_lv" "$QBT_CONF_NEW_MIN" && QBT_CONF_LAYOUT="new"
+    elif grep -q '^\[WebUI\]' "$CONF_ENTWARE" 2>/dev/null; then
+        QBT_CONF_LAYOUT="new"
+    fi
+    return 0
+}
+
+# Ключ скрипта → «раздел|имя в файле|старое имя (удалить везде)».
+# Пустое имя — ключ в этом формате не пишется, только вычищается.
+qbt_conf_map_key() {
+    _mk="$1"
+    if [ "$QBT_CONF_LAYOUT" = "new" ]; then
+        case "$_mk" in
+            WebUI\\*)
+                printf 'WebUI|%s|%s\n' "${_mk#WebUI\\}" "$_mk"
+                return 0
+                ;;
+            'Connection\Interface'|'Connection\InterfaceName'|'Downloads\SavePath'|'Connection\UPnP'|'Session\UPnP')
+                printf '||%s\n' "$_mk"
+                return 0
+                ;;
+        esac
+    fi
+    case "$_mk" in
+        Session*|MergeTrackersEnabled) _ms="BitTorrent" ;;
+        AutoDeleteAddedTorrentFile) _ms="Core" ;;
+        Accepted) _ms="LegalNotice" ;;
+        PortForwardingEnabled) _ms="Network" ;;
+        *) _ms="Preferences" ;;
+    esac
+    printf '%s|%s|\n' "$_ms" "$_mk"
+}
+
+# qBit хранит Disk IO по имени enum (Posix/PreadPwrite), WebAPI — числом.
+qbt_disk_io_name() {
+    case "$1" in
+        0) printf 'Default' ;;
+        1) printf 'MMap' ;;
+        2) printf 'Posix' ;;
+        3) printf 'SimplePreadPwrite' ;;
+        4) printf 'PreadPwrite' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+qbt_disk_io_num() {
+    case "$1" in
+        Default) printf '0' ;;
+        MMap) printf '1' ;;
+        Posix) printf '2' ;;
+        SimplePreadPwrite) printf '3' ;;
+        PreadPwrite) printf '4' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# Строка «имя=значение» из раздела $2 файла $1 (пусто — нет ключа).
+qbt_conf_line() {
+    QBT_CONF_SEC="$2" QBT_CONF_KEY="$3" awk '
+        BEGIN { target = "[" ENVIRON["QBT_CONF_SEC"] "]"; prefix = ENVIRON["QBT_CONF_KEY"] "=" }
+        { sub(/\r$/, "") }
+        /^\[/ { in_target = ($0 == target); next }
+        in_target && index($0, prefix) == 1 { print; exit }
+    ' "$1" 2>/dev/null
+}
+
+# Установить/заменить ключ Key\\Name=value в ini-подобном qBittorrent.conf
+# Ключ/значение через ENVIRON — awk -v съедает «\A» в WebUI\Auth...
+conf_set_key() {
+    _file="$1"
+    _key="$2"
+    _val="$3"
+    [ -n "$_file" ] && [ -n "$_key" ] || return 1
+    mkdir -p "$(dirname "$_file")"
+    [ -f "$_file" ] || {
+        printf '%s\n' "[BitTorrent]" > "$_file"
+        printf '%s\n' "[Preferences]" >> "$_file"
+        printf '%s\n' "[LegalNotice]" >> "$_file"
+        printf '%s\n' "Accepted=true" >> "$_file"
+    }
+
+    _map=$(qbt_conf_map_key "$_key")
+    _section="${_map%%|*}"
+    _rest="${_map#*|}"
+    _name="${_rest%%|*}"
+    _legacy="${_rest#*|}"
+    [ "$_key" = 'Session\DiskIOType' ] && _val=$(qbt_disk_io_name "$_val")
+    # Короткие имена [WebUI] (Port=) встречаются и в других разделах — там не трогаем
+    _dedup_other=1
+    [ "$_section" = "WebUI" ] && _dedup_other=0
+
+    _tmp="${_file}.tmp.$$"
+    QBT_CONF_KEY="$_name" QBT_CONF_VAL="$_val" QBT_CONF_SEC="$_section" \
+    QBT_CONF_LEGACY="$_legacy" QBT_CONF_DEDUP="$_dedup_other" awk '
+        BEGIN {
+            key = ENVIRON["QBT_CONF_KEY"]
+            val = ENVIRON["QBT_CONF_VAL"]
+            target = "[" ENVIRON["QBT_CONF_SEC"] "]"
+            legacy = ENVIRON["QBT_CONF_LEGACY"]
+            dedup_other = (ENVIRON["QBT_CONF_DEDUP"] == "1")
+            prefix = key "="
+            replaced = 0
+            in_target = 0
+            blanks = 0
+        }
+        # Пустые строки в конце раздела — после дописанного ключа
+        function flush_blanks() { while (blanks > 0) { print ""; blanks-- } }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line == "") { blanks++; next }
+            if (line ~ /^\[/) {
+                if (key != "" && in_target && !replaced) {
+                    print prefix val
+                    replaced = 1
+                }
+                flush_blanks()
+                in_target = (line == target)
+                print line
+                next
+            }
+            flush_blanks()
+            if (legacy != "" && index(line, legacy "=") == 1) next
+            if (key != "" && index(line, prefix) == 1) {
+                # В целевом разделе — одна строка (дубли схлопываем)
+                if (in_target) {
+                    if (!replaced) print prefix val
+                    replaced = 1
+                    next
+                }
+                if (dedup_other) next
+            }
+            print line
+        }
+        END {
+            if (key != "" && !replaced) {
+                if (!in_target) {
+                    if (blanks == 0) print ""
+                    flush_blanks()
+                    print target
+                }
+                print prefix val
+            }
+            flush_blanks()
+        }
+    ' "$_file" > "$_tmp" && mv -f "$_tmp" "$_file"
+    rm -f "$_tmp" 2>/dev/null || true
+}
+
+# Лимиты очереди, диска, соединений и слотов (ключи из sessionimpl.cpp)
+apply_session_limits() {
+    # Без очереди MaxActiveDownloads/Uploads не действуют
+    apply_to_all_configs 'Session\QueueingSystemEnabled' "true"
+    apply_to_all_configs 'Session\MaxActiveDownloads' "2"
+    apply_to_all_configs 'Session\MaxActiveUploads' "2"
+    # CheckingMemUsageSize — МиБ; DiskQueueSize — байты (4096 КиБ)
+    apply_to_all_configs 'Session\CheckingMemUsageSize' "128"
+    apply_to_all_configs 'Session\DiskQueueSize' "4194304"
+    apply_to_all_configs 'Session\PieceExtentAffinity' "true"
+    apply_to_all_configs 'Session\MaxConnections' "200"
+    apply_to_all_configs 'Session\MaxConnectionsPerTorrent' "100"
+    apply_to_all_configs 'Session\MaxUploads' "6"
+    apply_to_all_configs 'Session\MaxUploadsPerTorrent' "3"
+    # MergeTrackersEnabled — в [BitTorrent] без Session\ (BITTORRENT_KEY, не SESSION)
+    apply_to_all_configs 'MergeTrackersEnabled' "true"
+    # Удалять .torrent после успешного добавления (IfAdded; Always = ещё и при отмене)
+    apply_to_all_configs 'AutoDeleteAddedTorrentFile' "IfAdded"
+    # false = сразу качать после добавления (WebUI: «Не запускать загрузку автоматически» снята)
+    apply_to_all_configs 'Session\AddTorrentStopped' "false"
+    # дефолты конфига — без сводки в консоль (и для будущих ключей тоже)
+}
+
+# WebUI clientdata (qBit ≥5.2): Light + Compact + оптимизация таблиц.
+# full_url_tracker_column («полный адрес анонса») — не трогаем (сохраняем, если был true).
+apply_webui_look() {
+    _f="$CLIENTDATA_ENTWARE"
+    mkdir -p "$(dirname "$_f")"
+    _keep_full=0
+    if [ -f "$_f" ] && grep -qE '"full_url_tracker_column"[[:space:]]*:[[:space:]]*true' "$_f" 2>/dev/null; then
+        _keep_full=1
+    fi
+
+    if command -v jq >/dev/null 2>&1; then
+        if [ -s "$_f" ]; then
+            jq -c '. + {"color_scheme":"light","display_density":"compact","use_virtual_list":true}' "$_f" > "${_f}.tmp.$$" \
+                && mv -f "${_f}.tmp.$$" "$_f" || true
+        else
+            printf '%s\n' '{"color_scheme":"light","display_density":"compact","use_virtual_list":true}' > "$_f"
+        fi
+        rm -f "${_f}.tmp.$$" 2>/dev/null || true
+    else
+        # Без jq — пишем валидный JSON целиком (хрупкий sed ломал файл → qBit игнорировал)
+        if [ "$_keep_full" -eq 1 ]; then
+            printf '%s\n' '{"color_scheme":"light","display_density":"compact","use_virtual_list":true,"full_url_tracker_column":true}' > "$_f"
+        else
+            printf '%s\n' '{"color_scheme":"light","display_density":"compact","use_virtual_list":true}' > "$_f"
+        fi
+    fi
+    if ! grep -Fq '"use_virtual_list":true' "$_f" 2>/dev/null; then
+        qbt_warn "Не удалось записать use_virtual_list в $(friendly_path "$_f")"
+    fi
+}
+
+# После старта qBit: применить clientdata + Disk IO через WebAPI (иначе UI может не подхватить файл)
+qbt_webui_port_now() {
+    webui_port_from_conf
+}
+
+qbt_webapi_ready() {
+    _p=$(qbt_webui_port_now)
+    [ -n "$_p" ] || return 1
+    need_cmd curl || return 1
+    curl -fsS --connect-timeout 1 --max-time 3 \
+        "http://127.0.0.1:${_p}/api/v2/app/version" >/dev/null 2>&1
+}
+
+apply_webui_look_api() {
+    _p=$(qbt_webui_port_now)
+    [ -n "$_p" ] || return 1
+    need_cmd curl || return 1
+    _data='{"color_scheme":"light","display_density":"compact","use_virtual_list":true}'
+    curl -fsS --connect-timeout 2 --max-time 8 \
+        -X POST "http://127.0.0.1:${_p}/api/v2/clientdata/store" \
+        --data-urlencode "data=${_data}" >/dev/null 2>&1
+}
+
+apply_disk_io_api() {
+    [ -n "${SELECTED_DISK_IO:-}" ] || return 0
+    _p=$(qbt_webui_port_now)
+    [ -n "$_p" ] || return 1
+    need_cmd curl || return 1
+    curl -fsS --connect-timeout 2 --max-time 8 \
+        -X POST "http://127.0.0.1:${_p}/api/v2/app/setPreferences" \
+        --data-urlencode "json={\"disk_io_type\":${SELECTED_DISK_IO}}" >/dev/null 2>&1
+}
+
+qbt_apply_after_start() {
+    # ждём WebAPI до ~15 с, затем пишем настройки в живой qBit
+    _n=0
+    while [ "$_n" -lt 15 ]; do
+        if qbt_webapi_ready; then
+            apply_webui_look_api || true
+            apply_disk_io_api || true
+            # файл на диске тоже синхронизируем
+            apply_webui_look
+            return 0
+        fi
+        _n=$((_n + 1))
+        sleep 1
+    done
+    # API не ответил — хотя бы файл
+    apply_webui_look
+    return 0
+}
+
+# Перезаписать выбранные Session-* перед стартом (qBit иначе может затереть старым)
+apply_pending_session_settings() {
+    apply_webui_look
+    if [ -n "$SELECTED_DISK_IO" ]; then
+        apply_to_all_configs 'Session\DiskIOType' "$SELECTED_DISK_IO"
+        _chk=$(conf_get_key 'Session\DiskIOType' 2>/dev/null || true)
+        _chk=$(printf '%s' "$_chk" | tr -d ' \t\r\n')
+        if [ "$_chk" != "$SELECTED_DISK_IO" ]; then
+            qbt_err "Disk IO не записался (ждали ${SELECTED_DISK_IO}, в файле: ${_chk:-пусто})"
+        fi
+    fi
+    if [ -n "$SELECTED_IFACE" ]; then
+        apply_to_all_configs 'Session\Interface' "$SELECTED_IFACE"
+        apply_to_all_configs 'Session\InterfaceName' "$SELECTED_IFACE"
+        apply_to_all_configs 'Connection\Interface' "$SELECTED_IFACE"
+        apply_to_all_configs 'Connection\InterfaceName' "$SELECTED_IFACE"
+    fi
+    if [ -n "$SELECTED_SAVE_PATH" ]; then
+        apply_to_all_configs 'Session\DefaultSavePath' "$SELECTED_SAVE_PATH"
+        apply_to_all_configs 'Downloads\SavePath' "$SELECTED_SAVE_PATH"
+    fi
+    if [ -n "$SELECTED_LISTEN_PORT" ] && [ "$SELECTED_LISTEN_PORT" != "0" ]; then
+        apply_to_all_configs 'Session\Port' "$SELECTED_LISTEN_PORT"
+    fi
+    if [ -n "$SELECTED_WEBUI_PORT" ]; then
+        apply_to_all_configs 'WebUI\Port' "$SELECTED_WEBUI_PORT"
+        sync_init_webui_port "$SELECTED_WEBUI_PORT"
+    fi
+    if [ -n "$SELECTED_DL_LIMIT_KIB" ]; then
+        apply_to_all_configs 'Session\GlobalDLSpeedLimit' "$SELECTED_DL_LIMIT_KIB"
+    fi
+}
+
+apply_to_all_configs() {
+    _key="$1"
+    _val="$2"
+    _any=0
+    for _c in $(list_conf_files); do
+        conf_set_key "$_c" "$_key" "$_val"
+        _any=1
+    done
+    # Основной Entware-конфиг — всегда (даже если list пуст или есть только root)
+    mkdir -p "$(dirname "$CONF_ENTWARE")"
+    conf_set_key "$CONF_ENTWARE" "$_key" "$_val"
+}
+
+# Прочитать значение ключа из первого найденного конфига (пусто = нет ключа)
+conf_get_key() {
+    _map=$(qbt_conf_map_key "$1")
+    _gsec="${_map%%|*}"
+    _rest="${_map#*|}"
+    _gname="${_rest%%|*}"
+    [ -n "$_gname" ] || return 1
+    for _c in $(list_conf_files) "$CONF_ENTWARE"; do
+        [ -f "$_c" ] || continue
+        _v=$(qbt_conf_line "$_c" "$_gsec" "$_gname" | cut -d= -f2- | head -c 64)
+        [ "$1" = 'Session\DiskIOType' ] && _v=$(qbt_disk_io_num "$_v")
+        if [ -n "$_v" ]; then
+            printf '%s\n' "$_v"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_lan_subnet() {
+    _ip=""
+    # 1) RCI Bridge0
+    _out=$(qbt_rci_get "show/interface/Bridge0" 10 2>/dev/null || true)
+    [ -n "$_out" ] || _out=$(qbt_rci_parse "show interface Bridge0" 10 2>/dev/null || true)
+    [ -n "$_out" ] || _out=$(keenetic_cli "show interface Bridge0" 2>/dev/null || true)
+    if [ -n "$_out" ]; then
+        _ip=$(printf '%s' "$_out" | sed -n 's/.*"address"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n1)
+        [ -n "$_ip" ] || _ip=$(printf '%s' "$_out" | awk '/address:/ {print $2; exit}' | tr -d '\r",')
+    fi
+    if [ -z "$_ip" ]; then
+        _ip=$(ifconfig br0 2>/dev/null | awk '/inet addr:/{sub(/.*inet addr:/,""); sub(/ .*/,""); print; exit}')
+    fi
+    if [ -z "$_ip" ]; then
+        _ip=$(ip -4 addr show br0 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
+    fi
+    case "$_ip" in
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*)
+            _a=$(echo "$_ip" | cut -d. -f1)
+            _b=$(echo "$_ip" | cut -d. -f2)
+            _c=$(echo "$_ip" | cut -d. -f3)
+            LAN_SUBNET="${_a}.${_b}.${_c}.0/24"
+            ;;
+        *)
+            LAN_SUBNET="192.168.1.0/24"
+            ;;
+    esac
+}
+
+# Убрать ключи без «\», оставшиеся от старого awk -v (WebUIAuthSubnet… и т.п.)
+qbt_purge_broken_ini_keys() {
+    for _c in $(list_conf_files) "$CONF_ENTWARE" "$CONF_ROOT"; do
+        [ -f "$_c" ] || continue
+        _tmp="${_c}.purge.$$"
+        # shellcheck disable=SC2016
+        awk '
+            /^WebUIAuthSubnet/ { next }
+            /^SessionUPnP=/ { next }
+            /^SessionDiskIOType=/ { next }
+            /^ConnectionUPnP=/ { next }
+            /^ConnectionInterface=/ { next }
+            /^ConnectionInterfaceName=/ { next }
+            { sub(/\r$/, ""); print }
+        ' "$_c" > "$_tmp" && mv -f "$_tmp" "$_c"
+        rm -f "$_tmp" 2>/dev/null || true
+    done
+}
+
+configure_auth_and_upnp() {
+    # Без логина из LAN:
+    #   WebUI\AuthSubnetWhitelistEnabled=true
+    #   WebUI\AuthSubnetWhitelist=<LAN>/24
+    #   WebUI\LocalHostAuth=false
+    detect_lan_subnet
+
+    qbt_purge_broken_ini_keys
+
+    apply_to_all_configs 'WebUI\AuthSubnetWhitelist' "$LAN_SUBNET"
+    apply_to_all_configs 'WebUI\AuthSubnetWhitelistEnabled' "true"
+    apply_to_all_configs 'WebUI\LocalHostAuth' "false"
+
+    # Язык интерфейса WebUI — Русский
+    apply_to_all_configs 'General\Locale' "ru"
+
+    # Светлая схема + компактная плотность (web_clientdata.json)
+    apply_webui_look
+
+    # Лимиты / доп. настройки сессии (BitTorrent)
+    apply_session_limits
+
+    # Проброс портов торрентов (не WebUI). В формате 5.3+ *\UPnP вычищаются,
+    # UPnP выключен — порт пробрасывает правило Keenetic.
+    apply_to_all_configs 'Session\UPnP' "true"
+    apply_to_all_configs 'Connection\UPnP' "true"
+    [ "$QBT_CONF_LAYOUT" = "new" ] && apply_to_all_configs 'PortForwardingEnabled' "false"
+    apply_to_all_configs 'Accepted' "true"
+
+    qbt_purge_broken_ini_keys
+
+    if [ "$(conf_get_key 'WebUI\AuthSubnetWhitelist')" != "$LAN_SUBNET" ] \
+        || [ "$(conf_get_key 'WebUI\AuthSubnetWhitelistEnabled')" != "true" ] \
+        || [ "$(conf_get_key 'WebUI\LocalHostAuth')" != "false" ]; then
+        qbt_err "Не удалось записать AuthSubnetWhitelist в конфиг — вход без пароля не сработает"
+        if [ -f "$CONF_ENTWARE" ]; then
+            grep -E 'AuthSubnet|LocalHostAuth' "$CONF_ENTWARE" 2>/dev/null || true
+        fi
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Disk IO
+# ------------------------------------------------------------------------------
+
+choose_disk_io() {
+    printf '\n'
+    qbt_info "=== Тип ввода-вывода (Disk IO type) ==="
+
+    # Pread/pwrite (4) есть только в сборках с libtorrent 2.1 и новее.
+    _cur_val=$(conf_get_key 'Session\DiskIOType' 2>/dev/null || true)
+    _cur_val=$(printf '%s' "$_cur_val" | tr -d ' \t\r\n')
+    case "$_cur_val" in
+        2) _now_label="POSIX" ;;
+        3) _now_label="Простое чтение/запись (Simple pread/pwrite)" ;;
+        4) _now_label="Чтение/запись (Pread/pwrite)" ;;
+        0) _now_label="Default" ;;
+        "") _now_label="не задан" ;;
+        *) _now_label="$_cur_val" ;;
+    esac
+
+    echo "Режимы Disk IO type в qBittorrent (как в WebUI → Настройки → Дополнительно):"
+    echo
+    echo "  1) Default — режим «Default» в qBittorrent"
+    echo "  2) POSIX — режим «POSIX-compliant»"
+    if [ "$QBT_PREAD_PWRITE_SUPPORTED" = "1" ]; then
+        echo "  3) Чтение/запись — «Pread/pwrite» (не «Simple pread/pwrite»)"
+        _disk_io_default="4"
+        _disk_io_default_choice="3"
+        _disk_io_default_label="чтение/запись (Pread/pwrite)"
+    else
+        echo "  Режим Pread/pwrite недоступен в выбранной сборке libtorrent."
+        _disk_io_default="2"
+        _disk_io_default_choice="2"
+        _disk_io_default_label="POSIX"
+    fi
+    echo
+    echo "Сейчас: ${_now_label}"
+    echo "По умолчанию: ${_disk_io_default_label}"
+    echo
+    qbt_warn "Проверка после настройки:"
+    echo "  Чтобы понять, нормально ли работает qBit, протестируйте раздачу"
+    echo "  с большим числом сидов (не RuTracker)."
+    echo "  В WebUI: Вид → Статистика — подождите, пока скорость поднимется,"
+    echo "  и смотрите, нет ли перегрузки кэша. Её быть не должно."
+    echo "  Если перегрузка кэша есть — смените тип ввода-вывода; если не помогло —"
+    echo "  поставьте более высокие «Общие ограничения скорости» на скачивание:"
+    echo "  Настройки → Скорость."
+    echo
+    qbt_read "Ваш выбор [${_disk_io_default_choice}] (Enter — ${_disk_io_default_label}): "
+    if [ -z "$REPLY" ]; then
+        REPLY="$_disk_io_default_choice"
+    fi
+    case "$REPLY" in
+        1) SELECTED_DISK_IO="0" ;;
+        2) SELECTED_DISK_IO="2" ;;
+        3)
+            if [ "$QBT_PREAD_PWRITE_SUPPORTED" = "1" ]; then
+                SELECTED_DISK_IO="4"
+            else
+                qbt_warn "Pread/pwrite недоступен — оставляю POSIX"
+                SELECTED_DISK_IO="2"
+            fi
+            ;;
+        *)
+            qbt_warn "Неизвестный выбор — ставлю ${_disk_io_default_label}"
+            SELECTED_DISK_IO="$_disk_io_default"
+            ;;
+    esac
+    apply_to_all_configs 'Session\DiskIOType' "$SELECTED_DISK_IO"
+    _chk=$(conf_get_key 'Session\DiskIOType' 2>/dev/null || true)
+    _chk=$(printf '%s' "$_chk" | tr -d ' \t\r\n')
+    if [ "$_chk" = "$SELECTED_DISK_IO" ]; then
+        case "$SELECTED_DISK_IO" in
+            2) qbt_ok "Установлено: POSIX" ;;
+            4) qbt_ok "Установлено: чтение/запись (Pread/pwrite)" ;;
+            0) qbt_ok "Установлено: Default" ;;
+        esac
+    else
+        qbt_err "Не удалось записать Disk IO (в файле: ${_chk:-пусто})"
+    fi
+}
+
+# Мбит/с (как у провайдера) → КиБ/с для Session\Global*SpeedLimit
+# В conf хранится КиБ/с (sessionimpl: «saved as KiB»)
+qbt_mbps_to_kib() {
+    _mbps="$1"
+    case "$_mbps" in
+        ''|*[!0-9]*) printf '0'; return 1 ;;
+    esac
+    [ "$_mbps" -eq 0 ] 2>/dev/null && { printf '0'; return 0; }
+    # 1 Мбит/с ≈ 125 КиБ/с (десятичные Мбит)
+    printf '%s' $((_mbps * 125))
+}
+
+choose_speed_limits() {
+    # Только скачивание; GlobalUPSpeedLimit не трогаем
+    printf '\n'
+    qbt_info "=== Общие ограничения скорости ==="
+    echo "Укажите скорость скачивания в мегабитах в секунду (Мбит/с), не в мегабайтах."
+    echo "Если не знаете точную — берите цифру с тарифа провайдера (например 100)."
+    echo "Значение попадёт в Настройки → Скорость → Общие ограничения (скачивание)."
+    echo "0 — без ограничения. Enter — не менять текущее."
+    echo
+
+    _cur_dl=$(conf_get_key 'Session\GlobalDLSpeedLimit' 2>/dev/null || true)
+    _cur_dl=$(printf '%s' "$_cur_dl" | tr -d ' \t\r\n')
+    if [ -n "$_cur_dl" ] && [ "$_cur_dl" != "0" ]; then
+        echo "Сейчас скачивание: ${_cur_dl} КиБ/с (~$((_cur_dl / 125)) Мбит/с)"
+    else
+        echo "Сейчас скачивание: без ограничения"
+    fi
+    echo
+
+    qbt_read "Макс. скорость скачивания, Мбит/с: "
+    if [ -n "$REPLY" ]; then
+        case "$REPLY" in
+            *[!0-9]*)
+                qbt_warn "Некорректное число — скачивание не меняю"
+                ;;
+            *)
+                SELECTED_DL_LIMIT_KIB=$(qbt_mbps_to_kib "$REPLY")
+                apply_to_all_configs 'Session\GlobalDLSpeedLimit' "$SELECTED_DL_LIMIT_KIB"
+                if [ "$SELECTED_DL_LIMIT_KIB" = "0" ]; then
+                    qbt_ok "Скачивание: без ограничения"
+                else
+                    qbt_ok "Скачивание: ${REPLY} Мбит/с → ${SELECTED_DL_LIMIT_KIB} КиБ/с"
+                fi
+                ;;
+        esac
+    else
+        qbt_ok "Скачивание: без изменений"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Сетевой интерфейс интернета
+# ------------------------------------------------------------------------------
+
+# Linux-имя (eth2.4 / ppp0) по IP-адресу интерфейса Keenetic
+qbt_linux_if_by_addr() {
+    _a="$1"
+    [ -n "$_a" ] || return 1
+    case "$_a" in
+        */*) _a="${_a%%/*}" ;;
+    esac
+    # только IPv4
+    case "$_a" in
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;;
+        *) return 1 ;;
+    esac
+    if need_cmd ip; then
+        ip -o -4 addr show 2>/dev/null | awk -v a="$_a" '
+            $3 == "inet" {
+                split($4, p, "/")
+                if (p[1] == a) { gsub(/@.*/, "", $2); print $2; exit }
+            }
+        '
+        return 0
+    fi
+    return 1
+}
+
+# Существует ли linux-интерфейс
+qbt_linux_if_exists() {
+    [ -n "$1" ] || return 1
+    # кэш списка из ip link (один раз за collect)
+    if [ -n "${QBT_LINUX_IFACES:-}" ]; then
+        case " ${QBT_LINUX_IFACES} " in
+            *" $1 "*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    if need_cmd ip; then
+        ip link show "$1" >/dev/null 2>&1 && return 0
+    fi
+    [ -d "/sys/class/net/$1" ]
+}
+
+qbt_cache_linux_ifaces() {
+    QBT_LINUX_IFACES=""
+    if need_cmd ip; then
+        QBT_LINUX_IFACES=$(ip -o link show 2>/dev/null | awk -F': ' '{
+            n=$2; sub(/@.*/, "", n); printf "%s ", n
+        }')
+    elif [ -d /sys/class/net ]; then
+        QBT_LINUX_IFACES=$(ls /sys/class/net 2>/dev/null | tr '\n' ' ')
+    fi
+}
+
+# Первый существующий кандидат из списка аргументов
+qbt_first_existing_if() {
+    for _c in "$@"; do
+        [ -n "$_c" ] || continue
+        if qbt_linux_if_exists "$_c"; then
+            printf '%s\n' "$_c"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Подобрать linux eth для Keenetic-интерфейса
+# args: keenetic_name id address defaultgw_flag
+# Пусто = в Linux нет отдельного netdev (типично для портов свитча / Wi‑Fi AP)
+qbt_resolve_linux_eth() {
+    _kname="$1"
+    _kid="$2"
+    _kaddr="$3"
+    _kdefgw="$4"
+    _eth=""
+
+    _eth=$(qbt_linux_if_by_addr "$_kaddr" 2>/dev/null | head -n1)
+    if [ -n "$_eth" ]; then
+        printf '%s\n' "$_eth"
+        return 0
+    fi
+
+    case "$_kid" in
+        Wireguard*|WireGuard*)
+            _n=$(printf '%s' "$_kid" | sed 's/[^0-9]//g')
+            [ -n "$_n" ] || _n=0
+            qbt_first_existing_if "nwg${_n}" "wg${_n}" && return 0
+            ;;
+        Bridge*|bridge*)
+            _n=$(printf '%s' "$_kid" | sed 's/[^0-9]//g')
+            [ -n "$_n" ] || _n=0
+            qbt_first_existing_if "br${_n}" && return 0
+            ;;
+        OpkgTun*|opkgtun*)
+            _low=$(printf '%s' "$_kid" | tr 'A-Z' 'a-z')
+            qbt_first_existing_if "$_low" && return 0
+            ;;
+        # GigabitEthernet0/Vlan4 → eth2.4 / eth3.4
+        GigabitEthernet*/Vlan*|XGigabitEthernet*/Vlan*)
+            _vn=$(printf '%s' "$_kid" | sed -n 's|.*/[Vv]lan||p' | tr -d '\r')
+            case "$_vn" in
+                [0-9]|[0-9][0-9])
+                    qbt_first_existing_if "eth2.${_vn}" "eth3.${_vn}" "eth0.${_vn}" "eth1.${_vn}" && return 0
+                    ;;
+            esac
+            ;;
+        # GigabitEthernet0/0 → eth0 (если порт вынесен в linux; часто порта нет — свитч)
+        GigabitEthernet0/[0-9]|GigabitEthernet0/[0-9][0-9])
+            _pn=$(printf '%s' "$_kid" | sed 's|.*/||')
+            qbt_first_existing_if "eth${_pn}" "lan${_pn}" "lan$((_pn + 1))" && return 0
+            ;;
+        GigabitEthernet1/[0-9]|GigabitEthernet1/[0-9][0-9])
+            _pn=$(printf '%s' "$_kid" | sed 's|.*/||')
+            qbt_first_existing_if "eth${_pn}" "eth$((_pn + 4))" && return 0
+            ;;
+        XGigabitEthernet0/[0-9]|XGigabitEthernet0/[0-9][0-9])
+            _pn=$(printf '%s' "$_kid" | sed 's|.*/||')
+            qbt_first_existing_if "eth3" "eth4" "eth5" "eth${_pn}" && return 0
+            ;;
+        # Радио / AP: иногда wlanN / wifiN; у AP часто общего netdev нет
+        WifiMaster[0-9]|WifiMaster[0-9][0-9])
+            _n=$(printf '%s' "$_kid" | sed 's/[^0-9]//g')
+            qbt_first_existing_if "wlan${_n}" "wifi${_n}" "rai${_n}" "rax${_n}" "ra${_n}" && return 0
+            ;;
+        WifiMaster*/AccessPoint*|WifiMaster*/WifiStation*)
+            _n=$(printf '%s' "$_kid" | sed -n 's|^WifiMaster\([0-9]*\).*|\1|p')
+            _ap=$(printf '%s' "$_kid" | sed -n 's|.*/AccessPoint||p; s|.*/WifiStation||p' | tr -d '\r')
+            qbt_first_existing_if "wlan${_n}" "wlan${_n}.${_ap}" "ap${_ap}" "rai${_n}" "rax${_n}" && return 0
+            ;;
+        ISP|ISP[0-9]*|PPPoE*)
+            if [ -n "${DEFAULT_IFACE_HINT:-}" ]; then
+                printf '%s\n' "$DEFAULT_IFACE_HINT"
+                return 0
+            fi
+            qbt_first_existing_if "ppp0" "ppp1" && return 0
+            ;;
+    esac
+
+    # defaultgw / активный WAN → eth из default route
+    if [ -n "${DEFAULT_IFACE_HINT:-}" ]; then
+        case "$_kdefgw" in true|yes|1)
+            printf '%s\n' "$DEFAULT_IFACE_HINT"
+            return 0
+            ;;
+        esac
+        if [ -n "${DEFAULT_IFACE_NAME:-}" ]; then
+            if [ "$_kname" = "$DEFAULT_IFACE_NAME" ] || [ "$_kid" = "$DEFAULT_IFACE_NAME" ]; then
+                printf '%s\n' "$DEFAULT_IFACE_HINT"
+                return 0
+            fi
+        fi
+    fi
+
+    # Последняя попытка: нижний регистр id, если такой netdev есть
+    _low=$(printf '%s' "$_kid" | tr 'A-Z' 'a-z' | tr '/' '.')
+    case "$_low" in
+        eth*|br*|nwg*|ppp*|tun*|opkg*|wlan*|wifi*)
+            qbt_first_existing_if "$_low" && return 0
+            ;;
+    esac
+
+    return 1
+}
+
+# Пропуск только Guest и явного мусора. Остальные интерфейсы — в список.
+# return: 0=пропуск, 1=показывать
+qbt_iface_skip() {
+    _id="$1"
+    _name="$2"
+    _desc="$3"
+    _blob=$(printf '%s %s %s' "$_id" "$_name" "$_desc" | tr '[:upper:]' '[:lower:]')
+    case "$_blob" in
+        *guest*|*гостев*) return 0 ;;
+    esac
+    case "$_id" in
+        lo|Dummy*|Temp*|QG*) return 0 ;;
+    esac
+    case "$_name" in
+        Guest*|lo)
+            return 0 ;;
+        ''|[0-9]|[0-9][0-9])
+            # Мусор из index: "0","1","2"
+            return 0 ;;
+    esac
+    return 1
+}
+
+# Только RCI (localhost:79). ndmc для списка интерфейсов не используем.
+qbt_rci_get() {
+    # GET /rci/show/...
+    _path="$1"
+    _max="${2:-60}"
+    need_cmd curl || return 1
+    curl -fsS --connect-timeout 5 --max-time "$_max" \
+        "http://localhost:79/rci/${_path}" 2>/dev/null
+}
+
+qbt_rci_parse() {
+    _cmd="$1"
+    _max="${2:-60}"
+    need_cmd curl || return 1
+    curl -fsS --connect-timeout 5 --max-time "$_max" \
+        -H "Content-Type: application/json" \
+        -d "[{\"parse\":\"${_cmd}\"}]" \
+        "http://localhost:79/rci/" 2>/dev/null
+}
+
+# JSON show interface → строки: id|id|desc|addr||defgw|
+qbt_rci_parse_interfaces() {
+    awk '{
+        s = $0
+        while (match(s, /"id"[[:space:]]*:[[:space:]]*"/)) {
+            s = substr(s, RSTART + RLENGTH)
+            if (!match(s, /^[^"]+/)) break
+            id = substr(s, 1, RLENGTH)
+            rest = substr(s, RLENGTH + 1)
+            chunk = rest
+            if (match(rest, /"id"[[:space:]]*:[[:space:]]*"/))
+                chunk = substr(rest, 1, RSTART - 1)
+            if (id == "" || id == "lo") { s = rest; continue }
+            desc = ""
+            if (match(chunk, /"description"[[:space:]]*:[[:space:]]*"/)) {
+                t = substr(chunk, RSTART + RLENGTH)
+                if (match(t, /^[^"]*/)) desc = substr(t, 1, RLENGTH)
+            }
+            addr = ""
+            if (match(chunk, /"address"[[:space:]]*:[[:space:]]*"/)) {
+                t = substr(chunk, RSTART + RLENGTH)
+                if (match(t, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/))
+                    addr = substr(t, 1, RLENGTH)
+            }
+            defgw = "false"
+            if (match(chunk, /"defaultgw"[[:space:]]*:[[:space:]]*true/))
+                defgw = "true"
+            printf "%s|%s|%s|%s||%s|\n", id, id, desc, addr, defgw
+            s = rest
+        }
+    }'
+}
+
+qbt_rci_fetch_interfaces_json() {
+    # 1) GET /rci/show/interface — объект { "PPPoE0": {...}, ... }
+    _json=$(qbt_rci_get "show/interface" 60 2>/dev/null || true)
+    if [ -n "$_json" ] && printf '%s' "$_json" | grep -q '"id"'; then
+        printf '%s\n' "$_json"
+        return 0
+    fi
+    # 2) POST parse
+    _json=$(qbt_rci_parse "show interface" 60 2>/dev/null || true)
+    if [ -n "$_json" ] && printf '%s' "$_json" | grep -q '"id"'; then
+        printf '%s\n' "$_json"
+        return 0
+    fi
+    return 1
+}
+
+qbt_internet_iface_name() {
+    # Активный WAN из RCI show internet status
+    _is=$(qbt_rci_get "show/internet/status" 15 2>/dev/null || true)
+    [ -n "$_is" ] || _is=$(qbt_rci_parse "show internet status" 15 2>/dev/null || true)
+    [ -n "$_is" ] || return 1
+    printf '%s\n' "$_is" | awk '
+        /"interface"[[:space:]]*:[[:space:]]*"/ {
+            line = $0
+            sub(/.*"interface"[[:space:]]*:[[:space:]]*"/, "", line)
+            sub(/".*/, "", line)
+            if (line != "") { print line; exit }
+        }
+    '
+}
+
+qbt_default_route_dev() {
+    # Только имя после «dev» — иначе awk '{print $5}' ловит «link» из «scope link»
+    if need_cmd ip; then
+        ip -4 route show default 2>/dev/null | awk '
+            /default/ {
+                for (i = 1; i < NF; i++)
+                    if ($i == "dev" && $(i+1) != "") { print $(i+1); exit }
+            }'
+    fi
+}
+
+qbt_collect_interfaces() {
+    # Формат строки: keenetic_name|wan_id|description|linux_eth|flags
+    # Список — только из RCI show/interface (без ndmc)
+    _list_file="$1"
+    : > "$_list_file"
+    DEFAULT_IFACE_HINT=""
+    DEFAULT_IFACE_NAME=""
+    ensure_workdir
+
+    DEFAULT_IFACE_HINT=$(qbt_default_route_dev 2>/dev/null | head -n1 | tr -d '\r')
+    case "$DEFAULT_IFACE_HINT" in
+        link|scope|via|default|proto|metric|onlink|'')
+            DEFAULT_IFACE_HINT=""
+            ;;
+    esac
+    qbt_cache_linux_ifaces
+    if [ -n "$DEFAULT_IFACE_HINT" ] && ! qbt_linux_if_exists "$DEFAULT_IFACE_HINT"; then
+        DEFAULT_IFACE_HINT=""
+    fi
+
+    DEFAULT_IFACE_NAME=$(qbt_internet_iface_name 2>/dev/null | head -n1)
+    DEFAULT_IFACE_NAME=$(printf '%s' "$DEFAULT_IFACE_NAME" | tr -d '\r' | awk 'NF{print $1; exit}')
+
+    : > "$WORK_DIR/ifaces.parsed"
+    _json=$(qbt_rci_fetch_interfaces_json 2>/dev/null || true)
+    printf '%s\n' "$_json" > "$WORK_DIR/ifaces.raw" 2>/dev/null || true
+    if [ -n "$_json" ]; then
+        printf '%s\n' "$_json" | qbt_rci_parse_interfaces > "$WORK_DIR/ifaces.parsed" 2>/dev/null || true
+    fi
+
+    if [ -s "$WORK_DIR/ifaces.parsed" ]; then
+        while IFS='|' read -r _name _id _desc _addr _global _defgw _conn; do
+            [ -n "$_name" ] || [ -n "$_id" ] || continue
+            [ -n "$_name" ] || _name="$_id"
+            [ -n "$_id" ] || _id="$_name"
+
+            qbt_iface_skip "$_id" "$_name" "$_desc"
+            [ $? -eq 0 ] && continue
+
+            if [ -n "$DEFAULT_IFACE_NAME" ]; then
+                if [ "$_name" = "$DEFAULT_IFACE_NAME" ] || [ "$_id" = "$DEFAULT_IFACE_NAME" ]; then
+                    _defgw="true"
+                fi
+            fi
+
+            _eth=$(qbt_resolve_linux_eth "$_name" "$_id" "$_addr" "$_defgw" 2>/dev/null | head -n1)
+            if [ -n "$_eth" ] && ! qbt_linux_if_exists "$_eth"; then
+                _eth=""
+            fi
+
+            # *Ethernet*: только если есть реальный linux eth (будет в скобках). Остальные типы — как были.
+            case "$_id" in
+                *Ethernet*|*ethernet*)
+                    [ -n "$_eth" ] || continue
+                    ;;
+            esac
+
+            _flags=""
+            case "$_defgw" in true|yes|1) _flags="defaultgw" ;; esac
+            if [ -n "$DEFAULT_IFACE_HINT" ] && [ "$_eth" = "$DEFAULT_IFACE_HINT" ]; then
+                _flags="defaultgw"
+            fi
+            printf '%s|%s|%s|%s|%s\n' "$_name" "$_id" "$_desc" "$_eth" "$_flags" >> "$_list_file"
+        done < "$WORK_DIR/ifaces.parsed"
+    fi
+
+    if [ -s "$_list_file" ]; then
+        awk -F'|' '!seen[$1]++ {print}' "$_list_file" > "${_list_file}.u" && mv -f "${_list_file}.u" "$_list_file"
+        # Подсказка: кто defaultgw в RCI, иначе кто совпал с linux default route
+        if [ -z "$DEFAULT_IFACE_NAME" ]; then
+            DEFAULT_IFACE_NAME=$(awk -F'|' '$5 == "defaultgw" { print $1; exit }' "$_list_file")
+        fi
+        if [ -n "$DEFAULT_IFACE_HINT" ]; then
+            _pref=$(awk -F'|' -v e="$DEFAULT_IFACE_HINT" '
+                $4 == e {
+                    if ($1 ~ /^(ISP|PPPoE)/ || $2 ~ /^(ISP|PPPoE)/) { print $1; found=1; exit }
+                    if (!alt) alt=$1
+                }
+                END { if (!found && alt != "") print alt }
+            ' "$_list_file")
+            [ -n "$_pref" ] && DEFAULT_IFACE_NAME="$_pref"
+        fi
+    fi
+}
+
+choose_interface() {
+    printf '\n'
+    qbt_info "=== Сетевой интерфейс для qBittorrent ==="
+    qbt_warn "Для qBit обычно нужен WAN / VLAN провайдера (← интернет)."
+    qbt_warn "При смене провайдера — снова этот пункт или Session\\Interface в конфиге."
+    echo
+
+    ensure_workdir
+    _list_file="$WORK_DIR/ifaces.txt"
+    qbt_collect_interfaces "$_list_file"
+
+    # Текущее значение в конфиге qBit
+    _cur_iface=$(conf_get_key 'Session\Interface' 2>/dev/null || true)
+    [ -n "$_cur_iface" ] || _cur_iface=$(conf_get_key 'Session\InterfaceName' 2>/dev/null || true)
+    _cur_iface=$(printf '%s' "$_cur_iface" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    _keep_current=0
+    _cur_idx=""
+
+    if ! [ -s "$_list_file" ]; then
+        if [ -n "$_cur_iface" ]; then
+            echo "Сейчас в конфиге: ${_cur_iface}"
+        fi
+        qbt_warn "Список пуст. Введите имя вручную (например eth2.4, ppp0)."
+        qbt_read "Имя интерфейса [Enter — не менять]: "
+        if [ -z "$REPLY" ]; then
+            SELECTED_IFACE="$_cur_iface"
+            SELECTED_WAN_ID=""
+            _keep_current=1
+        else
+            SELECTED_IFACE="$REPLY"
+            SELECTED_WAN_ID=""
+        fi
+    else
+        # Имя Keenetic для подсказки, если collect не выставил
+        if [ -z "${DEFAULT_IFACE_NAME:-}" ] && [ -s "$_list_file" ]; then
+            DEFAULT_IFACE_NAME=$(awk -F'|' -v e="${DEFAULT_IFACE_HINT:-}" '
+                $5 == "defaultgw" { print $1; exit }
+                e != "" && $4 == e { print $1; exit }
+            ' "$_list_file")
+        fi
+        if [ -n "${DEFAULT_IFACE_HINT:-}" ]; then
+            if [ -n "${DEFAULT_IFACE_NAME:-}" ]; then
+                echo "Подсказка: default route сейчас через ${DEFAULT_IFACE_NAME} (${DEFAULT_IFACE_HINT})"
+            else
+                echo "Подсказка: default route сейчас через ${DEFAULT_IFACE_HINT}"
+            fi
+            echo
+        fi
+        if [ -n "$_cur_iface" ]; then
+            echo "Сейчас в конфиге qBit: ${_cur_iface}"
+            echo
+        else
+            echo "Сейчас в конфиге qBit: (не задан)"
+            echo
+        fi
+        echo "Доступные подключения:"
+        echo
+        _idx=0
+        _inet_idx=""
+        while IFS='|' read -r _name _id _desc _eth _flags; do
+            [ -n "$_name" ] || continue
+            _idx=$((_idx + 1))
+            _hint=""
+            _is_inet=0
+            [ "$_flags" = "defaultgw" ] && _is_inet=1
+            [ -n "$_eth" ] && [ "$_eth" = "${DEFAULT_IFACE_HINT:-}" ] && _is_inet=1
+            [ -n "${DEFAULT_IFACE_NAME:-}" ] && [ "$_name" = "$DEFAULT_IFACE_NAME" ] && _is_inet=1
+            [ "$_is_inet" -eq 1 ] && _hint="  ← интернет"
+            [ "$_is_inet" -eq 1 ] && [ -z "$_inet_idx" ] && _inet_idx="$_idx"
+            # Текущий из конфига
+            if [ -n "$_cur_iface" ]; then
+                if [ "$_eth" = "$_cur_iface" ] || [ "$_name" = "$_cur_iface" ] || [ "$_id" = "$_cur_iface" ]; then
+                    _cur_idx="$_idx"
+                    if [ -z "$_hint" ]; then
+                        _hint="  ← сейчас"
+                    else
+                        _hint="${_hint}, сейчас"
+                    fi
+                fi
+            fi
+            if [ -n "$_eth" ]; then
+                printf '  %2d) %s (%s)%s\n' "$_idx" "$_name" "$_eth" "$_hint"
+            else
+                printf '  %2d) %s%s\n' "$_idx" "$_name" "$_hint"
+            fi
+            if [ -n "$_eth" ]; then
+                eval "IFACE_$_idx=\"$_eth\""
+            else
+                eval "IFACE_$_idx=\"$_name\""
+            fi
+            eval "IFACE_ID_$_idx=\"$_id\""
+            [ -n "$_id" ] || eval "IFACE_ID_$_idx=\"$_name\""
+        done < "$_list_file"
+        _iface_count="$_idx"
+        echo
+        echo "  0) Не привязывать к интерфейсу"
+        echo "  m) Ввести имя вручную"
+        echo
+        # Enter всегда предлагает интерфейс «← интернет»
+        if [ -n "$_inet_idx" ]; then
+            qbt_read "Номер интерфейса с интернетом [${_inet_idx}] (Enter — интернет): "
+            [ -z "$REPLY" ] && REPLY="$_inet_idx"
+        elif [ -n "$_cur_idx" ]; then
+            qbt_read "Номер интерфейса с интернетом [${_cur_idx}] (Enter — текущий): "
+            [ -z "$REPLY" ] && REPLY="$_cur_idx"
+        else
+            qbt_read "Номер интерфейса с интернетом: "
+        fi
+
+        if [ -z "$REPLY" ]; then
+            SELECTED_IFACE="$_cur_iface"
+            SELECTED_WAN_ID=""
+            _keep_current=1
+        else
+            case "$REPLY" in
+                0)
+                    SELECTED_IFACE=""
+                    SELECTED_WAN_ID=""
+                    _keep_current=0
+                    # явная очистка
+                    apply_to_all_configs 'Session\Interface' ""
+                    apply_to_all_configs 'Session\InterfaceName' ""
+                    apply_to_all_configs 'Connection\Interface' ""
+                    apply_to_all_configs 'Connection\InterfaceName' ""
+                    qbt_warn "Привязка к интерфейсу снята"
+                    return 0
+                    ;;
+                m|M|р|Р)
+                    qbt_read "Имя OS-интерфейса (eth2.4 / ppp0): "
+                    SELECTED_IFACE="$REPLY"
+                    SELECTED_WAN_ID=""
+                    ;;
+                *)
+                    if [ "$REPLY" -ge 1 ] 2>/dev/null && [ "$REPLY" -le "$_iface_count" ] 2>/dev/null; then
+                        eval "SELECTED_IFACE=\$IFACE_${REPLY}"
+                        eval "SELECTED_WAN_ID=\$IFACE_ID_${REPLY}"
+                        [ -n "$SELECTED_WAN_ID" ] || SELECTED_WAN_ID=""
+                    else
+                        qbt_err "Неверный выбор — оставляю как было"
+                        SELECTED_IFACE="$_cur_iface"
+                        if [ -n "$_cur_idx" ]; then
+                            eval "SELECTED_WAN_ID=\$IFACE_ID_${_cur_idx}"
+                        else
+                            SELECTED_WAN_ID=""
+                        fi
+                        _keep_current=1
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+
+    # Подставить Keenetic WAN id по eth / default route (для ip static)
+    if [ -z "$SELECTED_WAN_ID" ]; then
+        SELECTED_WAN_ID=$(qbt_resolve_wan_id "${SELECTED_IFACE:-}" "$_list_file" 2>/dev/null || true)
+    fi
+
+    if [ "$_keep_current" -eq 1 ]; then
+        if [ -n "$SELECTED_IFACE" ]; then
+            qbt_ok "Оставлено: $SELECTED_IFACE"
+        else
+            qbt_warn "Привязка к интерфейсу не задана (без изменений)"
+        fi
+        return 0
+    fi
+
+    if [ -n "$SELECTED_IFACE" ]; then
+        apply_to_all_configs 'Session\Interface' "$SELECTED_IFACE"
+        apply_to_all_configs 'Session\InterfaceName' "$SELECTED_IFACE"
+        apply_to_all_configs 'Connection\Interface' "$SELECTED_IFACE"
+        apply_to_all_configs 'Connection\InterfaceName' "$SELECTED_IFACE"
+        qbt_ok "Интерфейс qBit: $SELECTED_IFACE"
+        [ -n "$SELECTED_WAN_ID" ] && qbt_ok "WAN Keenetic (проброс): $SELECTED_WAN_ID"
+    else
+        qbt_warn "Привязка к интерфейсу не задана"
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Проброс порта торрентов в CLI Keenetic (ip static … !Qbittorrent Keenetic)
+# ------------------------------------------------------------------------------
+
+listen_port_from_conf() {
+    _port=""
+    _port=$(conf_get_key 'Session\Port' 2>/dev/null || true)
+    [ -n "$_port" ] || _port=$(conf_get_key 'Connection\PortRangeMin' 2>/dev/null || true)
+    _port=$(printf '%s' "$_port" | tr -d '\r' | tr -d ' ')
+    printf '%s' "$_port"
+}
+
+# Энтропия для порта (+ соль попытки)
+qbt_rand_u16() {
+    _salt="${1:-0}"
+    _r=""
+    if [ -r /dev/urandom ]; then
+        _r=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' ')
+    fi
+    [ -n "$_r" ] || _r=$$
+    printf '%s' $((_r + _salt + $$))
+}
+
+# Торрент: 49152..57343 — не пересекается с WebUI
+qbt_random_listen_port() {
+    _r=$(qbt_rand_u16 "${1:-0}")
+    printf '%s' $((49152 + _r % 8192))
+}
+
+# WebUI: 57344..65535 — отдельный диапазон от торрента
+qbt_random_webui_high_port() {
+    _r=$(qbt_rand_u16 "${1:-0}")
+    printf '%s' $((57344 + _r % 8192))
+}
+
+# Тихая проверка: порт занят (tcp/udp listen)
+qbt_port_busy() {
+    _p="$1"
+    [ -n "$_p" ] || return 1
+    if need_cmd ss; then
+        ss -lntu 2>/dev/null | grep -E "[.:]${_p}[[:space:]]" >/dev/null 2>&1 && return 0
+    fi
+    if need_cmd netstat; then
+        netstat -lntu 2>/dev/null | grep -E "[.:]${_p}[[:space:]]" >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+# $1=kind (listen|webui); остальные — порты, которые нельзя брать
+qbt_random_free_port() {
+    _kind="$1"
+    shift
+    _n=0
+    _p=""
+    while [ "$_n" -lt 64 ]; do
+        if [ "$_kind" = "webui" ]; then
+            _p=$(qbt_random_webui_high_port "$_n")
+        else
+            _p=$(qbt_random_listen_port "$_n")
+        fi
+        _n=$((_n + 1))
+        _skip=0
+        for _a in "$@"; do
+            [ -n "$_a" ] && [ "$_p" = "$_a" ] && _skip=1 && break
+        done
+        [ "$_skip" -eq 1 ] && continue
+        qbt_port_busy "$_p" && continue
+        printf '%s' "$_p"
+        return 0
+    done
+    # линейный запасной поиск в своём диапазоне — никогда не вернём avoid
+    if [ "$_kind" = "webui" ]; then
+        _base=57344
+    else
+        _base=49152
+    fi
+    _i=0
+    while [ "$_i" -lt 8192 ]; do
+        _p=$((_base + (_i + $$) % 8192))
+        _i=$((_i + 1))
+        _skip=0
+        for _a in "$@"; do
+            [ -n "$_a" ] && [ "$_p" = "$_a" ] && _skip=1 && break
+        done
+        [ "$_skip" -eq 1 ] && continue
+        qbt_port_busy "$_p" && continue
+        printf '%s' "$_p"
+        return 0
+    done
+    if [ "$_kind" = "webui" ]; then
+        printf '%s' "$WEBUI_DEFAULT_PORT"
+    else
+        printf '%s' "$_base"
+    fi
+}
+
+# ARGS в S89qbittorrent: --webui-port=N
+sync_init_webui_port() {
+    _p="$1"
+    [ -n "$_p" ] || return 0
+    [ -f "$INIT_SCRIPT" ] || return 0
+    if grep -q 'webui-port=' "$INIT_SCRIPT" 2>/dev/null; then
+        sed -i "s/--webui-port=[0-9][0-9]*/--webui-port=${_p}/g" "$INIT_SCRIPT" 2>/dev/null || true
+    fi
+}
+
+choose_webui_port() {
+    printf '\n'
+    qbt_info "=== Порт WebUI (панель) ==="
+    _cur=$(webui_port_from_conf)
+    _cur=$(printf '%s' "$_cur" | tr -d ' \t\r\n')
+    [ -n "$_cur" ] || _cur="$WEBUI_DEFAULT_PORT"
+    # свой диапазон + явно не совпадать с портом торрента
+    _rand=$(qbt_random_free_port webui "${SELECTED_LISTEN_PORT:-}" "$WEBUI_DEFAULT_PORT")
+    echo "Сейчас: ${_cur}"
+    echo "Enter — случайный свободный порт (${_rand})"
+    echo "0     — дефолтный ${WEBUI_DEFAULT_PORT}"
+    echo "1     — оставить текущий"
+    echo "2     — ввести вручную"
+    echo
+    qbt_read "Порт панели WebUI: "
+    case "$REPLY" in
+        "")
+            SELECTED_WEBUI_PORT="$_rand"
+            ;;
+        0)
+            SELECTED_WEBUI_PORT="$WEBUI_DEFAULT_PORT"
+            ;;
+        1)
+            SELECTED_WEBUI_PORT="$_cur"
+            ;;
+        2)
+            qbt_read "Номер порта: "
+            case "$REPLY" in
+                ''|*[!0-9]*)
+                    qbt_warn "Некорректный порт — оставляю ${_cur}"
+                    SELECTED_WEBUI_PORT="$_cur"
+                    ;;
+                *)
+                    if [ -n "${SELECTED_LISTEN_PORT:-}" ] && [ "$REPLY" = "$SELECTED_LISTEN_PORT" ]; then
+                        qbt_warn "Порт ${REPLY} занят под торрент — беру ${_rand}"
+                        SELECTED_WEBUI_PORT="$_rand"
+                    elif qbt_port_busy "$REPLY" && [ "$REPLY" != "$_cur" ]; then
+                        qbt_warn "Порт ${REPLY} занят — беру ${_rand}"
+                        SELECTED_WEBUI_PORT="$_rand"
+                    else
+                        SELECTED_WEBUI_PORT="$REPLY"
+                    fi
+                    ;;
+            esac
+            ;;
+        *)
+            qbt_warn "Неверный выбор — оставляю ${_cur}"
+            SELECTED_WEBUI_PORT="$_cur"
+            ;;
+    esac
+    # жёстко: WebUI ≠ Session\Port
+    if [ -n "${SELECTED_LISTEN_PORT:-}" ] && [ "$SELECTED_WEBUI_PORT" = "$SELECTED_LISTEN_PORT" ]; then
+        SELECTED_WEBUI_PORT=$(qbt_random_free_port webui "$SELECTED_LISTEN_PORT" "$WEBUI_DEFAULT_PORT")
+        qbt_warn "WebUI не должен совпадать с портом торрента — ставлю ${SELECTED_WEBUI_PORT}"
+    fi
+    apply_to_all_configs 'WebUI\Port' "$SELECTED_WEBUI_PORT"
+    sync_init_webui_port "$SELECTED_WEBUI_PORT"
+    qbt_ok "Порт WebUI: ${SELECTED_WEBUI_PORT}"
+}
+
+# Keenetic id для ip static (ISP / GigabitEthernet0/Vlan4…), не linux eth
+# args: linux_or_keenetic_iface [ifaces_list_file]
+qbt_resolve_wan_id() {
+    _want="$1"
+    _lf="$2"
+    _wan=""
+
+    if [ -n "${SELECTED_WAN_ID:-}" ]; then
+        case "$SELECTED_WAN_ID" in
+            eth*|br*|nwg*|ppp*|opkg*|wlan*|wifi*|tun*) ;;
+            *) printf '%s\n' "$SELECTED_WAN_ID"; return 0 ;;
+        esac
+    fi
+
+    # Из списка интерфейсов: eth → Keenetic id
+    if [ -n "$_lf" ] && [ -s "$_lf" ] && [ -n "$_want" ]; then
+        _wan=$(awk -F'|' -v w="$_want" '
+            $4 == w { print $2; exit }
+            $1 == w { print $2; exit }
+            $2 == w { print $2; exit }
+        ' "$_lf")
+        if [ -n "$_wan" ]; then
+            case "$_wan" in
+                eth*|br*|nwg*|ppp*) ;;
+                *) printf '%s\n' "$_wan"; return 0 ;;
+            esac
+        fi
+    fi
+
+    # Активный интернет / default route name
+    if [ -n "${DEFAULT_IFACE_NAME:-}" ]; then
+        case "$DEFAULT_IFACE_NAME" in
+            eth*|br*|nwg*|ppp*) ;;
+            *) printf '%s\n' "$DEFAULT_IFACE_NAME"; return 0 ;;
+        esac
+    fi
+    _wan=$(qbt_internet_iface_name 2>/dev/null | head -n1 | tr -d '\r')
+    if [ -n "$_wan" ]; then
+        case "$_wan" in
+            eth*|br*|nwg*|ppp*) ;;
+            *) printf '%s\n' "$_wan"; return 0 ;;
+        esac
+    fi
+
+    # Частый случай на Keenetic
+    printf '%s\n' "ISP"
+}
+
+# Удалить одно правило ip static: parse-no + POST /rci/ip/static {"no":true}
+# (на части прошивок один из каналов молчит — бьём обоими; tcp и udp отдельно)
+keenetic_rci_delete_ip_static() {
+    _proto=$1; _wan=$2; _port=$3; _lan=$4; _top=$5
+    [ -n "$_top" ] || _top="$_port"
+    keenetic_cli "no ip static ${_proto} ${_wan} ${_port} ${_lan} ${_top}" >/dev/null 2>&1 || true
+    if need_cmd curl; then
+        curl -fsS -H "Content-Type: application/json" \
+            -d "{\"protocol\":\"${_proto}\",\"interface\":\"${_wan}\",\"port\":${_port},\"to-address\":\"${_lan}\",\"to-port\":${_top},\"no\":true}" \
+            "http://localhost:79/rci/ip/static" >/dev/null 2>&1 || true
+    fi
+}
+
+# Строки ip static только с нашим !описанием (не любое «qbittorrent»).
+# Основное: !Qbittorrent Keenetic; запасное из установщика: !Qbittorrent_Keenetic
+qbt_pfwd_ours_lines() {
+    _cfg_in=$1
+    printf '%s' "$_cfg_in" | sed 's/\\n/\n/g;s/\\r/\n/g' | tr '"' '\n' \
+        | grep -i 'ip static' \
+        | grep -E "!(${PORT_FWD_DESC}|Qbittorrent_Keenetic)([[:space:]]|\$)"
+}
+
+remove_port_forwards_by_desc() {
+    # Только правила с нашим описанием → на каждый порт снимаем tcp И udp.
+    ensure_workdir
+    _list="$WORK_DIR/pfwd-old.txt"
+    _cfg=$(keenetic_cli "show running-config" 2>/dev/null || true)
+    [ -n "$_cfg" ] || return 0
+
+    # уникальные wan port lan toport (без proto)
+    qbt_pfwd_ours_lines "$_cfg" \
+        | sed -n 's/.*ip static[[:space:]]\+\(tcp\|udp\)[[:space:]]\+\([^[:space:]]\+\)[[:space:]]\+\([0-9]\+\)[[:space:]]\+\([0-9.]\+\)[[:space:]]\+\([0-9]\+\).*/\2 \3 \4 \5/p' \
+        | awk '!seen[$0]++' > "$_list" 2>/dev/null || true
+
+    if ! [ -s "$_list" ]; then
+        return 0
+    fi
+
+    _removed=0
+    _failed=0
+    while IFS= read -r _row; do
+        [ -n "$_row" ] || continue
+        set -- $_row
+        _wan=$1; _port=$2; _lan=$3; _top=$4
+        [ -n "$_wan" ] && [ -n "$_port" ] && [ -n "$_lan" ] || continue
+        [ -n "$_top" ] || _top="$_port"
+        qbt_info "Удаляю tcp+udp «${PORT_FWD_DESC}»: ${_wan} ${_port} → ${_lan}:${_top}"
+        for _proto in tcp udp; do
+            keenetic_rci_delete_ip_static "$_proto" "$_wan" "$_port" "$_lan" "$_top"
+        done
+        _still=$(keenetic_cli "show running-config" 2>/dev/null || true)
+        _left=$(qbt_pfwd_ours_lines "$_still" | grep -F " ${_wan} ${_port} ${_lan} ${_top}" || true)
+        if [ -n "$_left" ]; then
+            qbt_warn "Не удалось снять порт ${_port} (осталось tcp/udp)"
+            _failed=$((_failed + 1))
+        else
+            _removed=$((_removed + 1))
+        fi
+    done < "$_list"
+
+    if [ "$_removed" -gt 0 ]; then
+        keenetic_cli "system configuration save" >/dev/null 2>&1 || true
+        qbt_ok "Снято своих пробросов «${PORT_FWD_DESC}» (портов tcp+udp): ${_removed}"
+    fi
+    [ "$_failed" -eq 0 ] || return 1
+    return 0
+}
+
+configure_port_forward() {
+    printf '\n'
+    qbt_info "=== Проброс порта (Keenetic CLI) ==="
+    echo
+
+    _cur_port=$(listen_port_from_conf)
+    _cur_webui=$(webui_port_from_conf)
+    _rand_port=$(qbt_random_free_port listen "${_cur_webui:-}" "${SELECTED_WEBUI_PORT:-}" "$WEBUI_DEFAULT_PORT")
+    if [ -n "$_cur_port" ]; then
+        echo "Сейчас в конфиге qBit: ${_cur_port}"
+    else
+        echo "Сейчас в конфиге qBit: (порт не задан)"
+    fi
+    echo "Enter — случайный порт (${_rand_port})"
+    echo "0     — не менять порт в конфиге"
+    echo
+    qbt_read "Порт входящих соединений: "
+    _port_keep=0
+    case "$REPLY" in
+        "")
+            SELECTED_LISTEN_PORT="$_rand_port"
+            ;;
+        0)
+            if [ -z "$_cur_port" ]; then
+                qbt_warn "В конфиге порта нет — ставлю случайный ${_rand_port}"
+                SELECTED_LISTEN_PORT="$_rand_port"
+            else
+                SELECTED_LISTEN_PORT="$_cur_port"
+                _port_keep=1
+            fi
+            ;;
+        *[!0-9]*|'')
+            qbt_err "Некорректный порт — проброс пропущен"
+            return 1
+            ;;
+        *)
+            if [ "$REPLY" = "${_cur_webui:-}" ] || [ "$REPLY" = "${SELECTED_WEBUI_PORT:-}" ]; then
+                qbt_warn "Порт ${REPLY} занят под WebUI — беру ${_rand_port}"
+                SELECTED_LISTEN_PORT="$_rand_port"
+            else
+                SELECTED_LISTEN_PORT="$REPLY"
+            fi
+            ;;
+    esac
+
+    # WAN для ip static — id Keenetic (не eth2.4). Не спрашиваем.
+    _wan=$(qbt_resolve_wan_id "${SELECTED_IFACE:-}" "${WORK_DIR:-/tmp}/ifaces.txt" 2>/dev/null || true)
+    [ -n "$_wan" ] || _wan=$(qbt_resolve_wan_id "${SELECTED_IFACE:-}" "" 2>/dev/null || true)
+    [ -n "$_wan" ] || _wan="ISP"
+    SELECTED_WAN_ID="$_wan"
+    echo "WAN для проброса (Keenetic id): ${_wan}"
+
+    _lan=$(router_lan_ip)
+    if [ "$_port_keep" -eq 0 ]; then
+        apply_to_all_configs 'Session\Port' "$SELECTED_LISTEN_PORT"
+    fi
+
+    qbt_info "Снимаю старые правила «${PORT_FWD_DESC}» (если были)..."
+    remove_port_forwards_by_desc
+
+    # Описание правила — суффикс !имя (как в CLI Keenetic)
+    _desc_arg="!${PORT_FWD_DESC}"
+    _ok=0
+    for _proto in tcp udp; do
+        _cmd="ip static ${_proto} ${_wan} ${SELECTED_LISTEN_PORT} ${_lan} ${SELECTED_LISTEN_PORT} ${_desc_arg}"
+        qbt_info "CLI: $_cmd"
+        if keenetic_cli "$_cmd" >/dev/null 2>&1; then
+            _ok=$((_ok + 1))
+        else
+            # без пробела в описании — запасной вариант
+            _cmd2="ip static ${_proto} ${_wan} ${SELECTED_LISTEN_PORT} ${_lan} ${SELECTED_LISTEN_PORT} !Qbittorrent_Keenetic"
+            qbt_warn "Повтор без пробела в описании..."
+            if keenetic_cli "$_cmd2" >/dev/null 2>&1; then
+                _ok=$((_ok + 1))
+            else
+                qbt_err "Не удалось: $_cmd"
+            fi
+        fi
+    done
+
+    if [ "$_ok" -gt 0 ]; then
+        keenetic_cli "system configuration save" >/dev/null 2>&1 || true
+        if [ "$_port_keep" -eq 1 ]; then
+            qbt_ok "Проброс ${_cur_port}/tcp+udp → ${_lan} на ${_wan} (порт в qBit не меняли)"
+        else
+            qbt_ok "Проброс ${SELECTED_LISTEN_PORT}/tcp+udp → ${_lan} на ${_wan}"
+        fi
+    else
+        qbt_err "Проброс порта не создан — настройте вручную в веб-интерфейсе Keenetic"
+        return 1
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Выбор папки загрузок (без встроенной памяти)
+# ------------------------------------------------------------------------------
+
+format_size_human() {
+    awk -v kb="$1" 'BEGIN{
+        if (kb+0 >= 1024*1024) printf "%.1f GB", kb/1024/1024;
+        else if (kb+0 >= 1024) printf "%.0f MB", kb/1024;
+        else printf "%s KB", kb;
+    }'
+}
+
+is_internal_storage_mp() {
+    case "$1" in
+        /storage|/tmp/mnt/storage|/mnt/storage) return 0 ;;
+    esac
+    return 1
+}
+
+# База пути — UUID раздела? (Keenetic дублирует /tmp/mnt/UUID и /tmp/mnt/LABEL)
+qbt_mp_basename_is_uuid() {
+    printf '%s' "$(basename "$1")" | grep -qiE \
+        '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+}
+
+# Чистый LABEL с раздела (busybox blkid часто игнорирует -s/-o и печатает всю строку)
+qbt_disk_label() {
+    _dev="$1"
+    _mp="$2"
+    _label=$(basename "$_mp")
+    if need_cmd blkid && [ -n "$_dev" ] && [ -e "$_dev" ]; then
+        _raw=$(blkid "$_dev" 2>/dev/null | tr -d '\r')
+        _l=$(printf '%s' "$_raw" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | head -n1)
+        [ -n "$_l" ] || _l=$(blkid -s LABEL -o value "$_dev" 2>/dev/null | head -n1 | tr -d '\r')
+        case "$_l" in
+            ''|*LABEL=*|*UUID=*|/dev/*|*'='*) ;;
+            *) _label="$_l" ;;
+        esac
+    fi
+    case "$_label" in
+        *LABEL=*|*UUID=*|/dev/*|*'='*)
+            _label=$(basename "$_mp")
+            ;;
+    esac
+    printf '%s\n' "$_label"
+}
+
+# Обход папок под корнем раздела. Результат → SELECTED_SAVE_PATH
+qbt_browse_save_dir() {
+    _root="$1"
+    _label="$2"
+    _cur="$_root"
+    _list="$WORK_DIR/browse-dirs.txt"
+
+    [ -d "$_root" ] || return 1
+    echo
+    echo "Раздел: ${_label:-$_root}"
+    echo "Листайте папки номером, Enter — выбрать текущую."
+
+    while true; do
+        printf '\n'
+        echo "Текущая: $(friendly_path "$_cur")"
+        printf '  (%s)\n' "$_cur"
+        echo
+        : > "$_list"
+        _n=0
+        for _d in "$_cur"/*; do
+            [ -d "$_d" ] || continue
+            _base="${_d##*/}"
+            case "$_base" in
+                .|..|.*) continue ;;
+            esac
+            _n=$((_n + 1))
+            printf '%s\n' "$_d" >> "$_list"
+            printf '  %2d) %s/\n' "$_n" "$_base"
+        done
+        [ "$_n" -eq 0 ] && echo "  (подпапок нет)"
+        echo
+        if [ "$_cur" != "$_root" ]; then
+            echo "  0) на уровень выше"
+        fi
+        echo "  Enter — использовать эту папку"
+        echo "  n)     создать подпапку и войти"
+        echo
+        qbt_read "Выбор: "
+        case "$REPLY" in
+            "")
+                SELECTED_SAVE_PATH="$_cur"
+                return 0
+                ;;
+            0|..)
+                if [ "$_cur" != "$_root" ]; then
+                    _parent=$(dirname "$_cur")
+                    case "$_parent" in
+                        "$_root"|"$_root"/*) _cur="$_parent" ;;
+                        *) _cur="$_root" ;;
+                    esac
+                fi
+                ;;
+            n|N)
+                qbt_read "Имя новой папки: "
+                [ -n "$REPLY" ] || continue
+                case "$REPLY" in
+                    */*|*'|'*) qbt_err "Некорректное имя"; continue ;;
+                esac
+                _new="${_cur}/${REPLY}"
+                if mkdir -p "$_new" 2>/dev/null; then
+                    _cur="$_new"
+                else
+                    qbt_err "Не удалось создать $_new"
+                fi
+                ;;
+            *[!0-9]*)
+                qbt_err "Неверный выбор"
+                ;;
+            *)
+                _d=$(sed -n "${REPLY}p" "$_list" 2>/dev/null)
+                if [ -n "$_d" ] && [ -d "$_d" ]; then
+                    _cur="$_d"
+                else
+                    qbt_err "Неверный номер"
+                fi
+                ;;
+        esac
+    done
+}
+
+choose_save_path() {
+    printf '\n'
+    qbt_info "=== Папка для загрузок торрентов ==="
+    echo
+
+    ensure_workdir
+    _vols_raw="$WORK_DIR/vols.raw"
+    _vols="$WORK_DIR/vols.txt"
+    _df_list="$WORK_DIR/df-mnt.txt"
+    : > "$_vols_raw"
+    : > "$_vols"
+
+    # Смонтированные точки из df (без pipe→while в subshell)
+    df -kP 2>/dev/null | awk 'NR>1 {print $6"|"$4"|"$2"|"$1}' > "$_df_list"
+    while IFS='|' read -r _mp _avail _total _dev; do
+        [ -n "$_mp" ] || continue
+        case "$_mp" in
+            /|/opt|/tmp|/tmp/root|/proc|/sys|/dev|/overlay|/rom) continue ;;
+            /tmp/mnt/*|/mnt/*|/media/*) ;;
+            *) continue ;;
+        esac
+        is_internal_storage_mp "$_mp" && continue
+        qbt_mp_basename_is_uuid "$_mp" && continue
+        [ "$_avail" -gt 10240 ] 2>/dev/null || continue
+        _label=$(qbt_disk_label "$_dev" "$_mp")
+        if [ -n "$_label" ] && [ -d "/tmp/mnt/$_label" ]; then
+            _mp="/tmp/mnt/$_label"
+        elif [ -n "$_label" ] && [ -d "/mnt/$_label" ]; then
+            _mp="/mnt/$_label"
+        fi
+        printf '%s|%s|%s|%s|%s\n' "$_mp" "$_label" "$_avail" "$_total" "$_dev" >> "$_vols_raw"
+    done < "$_df_list"
+
+    for _mp in /tmp/mnt/* /mnt/*; do
+        [ -d "$_mp" ] || continue
+        is_internal_storage_mp "$_mp" && continue
+        qbt_mp_basename_is_uuid "$_mp" && continue
+        grep -q "^${_mp}|" "$_vols_raw" 2>/dev/null && continue
+        _df=$(df -kP "$_mp" 2>/dev/null | awk 'NR==2 {print $1"|"$2"|"$4}')
+        [ -n "$_df" ] || continue
+        _dev=$(echo "$_df" | cut -d'|' -f1)
+        _total=$(echo "$_df" | cut -d'|' -f2)
+        _avail=$(echo "$_df" | cut -d'|' -f3)
+        [ "$_avail" -gt 10240 ] 2>/dev/null || continue
+        _label=$(qbt_disk_label "$_dev" "$_mp")
+        printf '%s|%s|%s|%s|%s\n' "$_mp" "$_label" "$_avail" "$_total" "$_dev" >> "$_vols_raw"
+    done
+
+    if [ -s "$_vols_raw" ]; then
+        awk -F'|' '
+            {
+                mp=$1; label=$2; avail=$3; total=$4; dev=$5
+                n = split(mp, a, "/")
+                base = a[n]
+                score = 1
+                if (label != "" && base == label) score += 5
+                if (mp ~ /^\/tmp\/mnt\//) score += 1
+                key = (dev != "" && dev ~ /^\/dev\//) ? dev : mp
+                if (!(key in best) || score > sc[key]) {
+                    best[key] = mp "|" label "|" avail "|" total
+                    sc[key] = score
+                }
+            }
+            END {
+                for (k in best) print best[k]
+            }
+        ' "$_vols_raw" | sort -t'|' -k2,2 > "$_vols"
+    fi
+
+    if ! [ -s "$_vols" ]; then
+        qbt_err "Внешние диски не найдены — папку загрузок не меняю."
+        SELECTED_SAVE_PATH=""
+    else
+        echo "Доступные разделы:"
+        echo
+        _idx=0
+        while IFS='|' read -r _mp _label _avail _total; do
+            _idx=$((_idx + 1))
+            _af=$(format_size_human "$_avail")
+            _tf=$(format_size_human "$_total")
+            [ -n "$_label" ] || _label="${_mp##*/}"
+            printf '  %2d) %-20s  свободно %s / %s\n' "$_idx" "$_label" "$_af" "$_tf"
+            printf '      путь: %s\n' "$_mp"
+            eval "VOL_$_idx=\"$_mp\""
+            eval "VOL_LABEL_$_idx=\"$_label\""
+        done < "$_vols"
+        echo
+        echo "  0) Пропустить (не менять папку)"
+        echo
+        qbt_read "Номер раздела: "
+        case "$REPLY" in
+            0|"")
+                SELECTED_SAVE_PATH=""
+                ;;
+            *[!0-9]*)
+                qbt_err "Неверный выбор"
+                SELECTED_SAVE_PATH=""
+                ;;
+            *)
+                eval "_mp=\$VOL_${REPLY}"
+                eval "_label=\$VOL_LABEL_${REPLY}"
+                if [ -z "$_mp" ] || [ ! -d "$_mp" ]; then
+                    qbt_err "Неверный выбор раздела"
+                    SELECTED_SAVE_PATH=""
+                else
+                    qbt_browse_save_dir "$_mp" "$_label" || SELECTED_SAVE_PATH=""
+                fi
+                ;;
+        esac
+    fi
+
+    if [ -n "$SELECTED_SAVE_PATH" ]; then
+        mkdir -p "$SELECTED_SAVE_PATH" 2>/dev/null || {
+            qbt_err "Не удалось создать $SELECTED_SAVE_PATH"
+            return 1
+        }
+        apply_to_all_configs 'Session\DefaultSavePath' "$SELECTED_SAVE_PATH"
+        apply_to_all_configs 'Downloads\SavePath' "$SELECTED_SAVE_PATH"
+        qbt_ok "Папка загрузок: $(friendly_path "$SELECTED_SAVE_PATH")"
+        printf '  (%s)\n' "$SELECTED_SAVE_PATH"
+    else
+        qbt_warn "Папка загрузок не изменена"
+    fi
+}
+
+ensure_configs_exist() {
+    # Короткий запуск, чтобы qBit создал конфиги, если их нет — потом ОБЯЗАТЕЛЬНО стоп
+    if [ -f "$CONF_ENTWARE" ]; then
+        return 0
+    fi
+    qbt_info "Конфиг ещё не создан — первый запуск для инициализации..."
+    mkdir -p "$(dirname "$CONF_ENTWARE")"
+    if [ -x "$BIN_DIR/qbittorrent-nox" ]; then
+        "$BIN_DIR/qbittorrent-nox" --webui-port=9080 --profile=/opt/etc --configuration=entware -d >/dev/null 2>&1 || true
+        sleep 2
+        killall qbittorrent-nox >/dev/null 2>&1 || true
+        sleep 1
+        qbt_wait_stopped || true
+    fi
+    # Минимальный шаблон в формате текущей версии (conf_set_key раскладывает по разделам)
+    [ -f "$CONF_ENTWARE" ] || {
+        conf_set_key "$CONF_ENTWARE" 'Session\DefaultSavePath' "/opt/tmp"
+        conf_set_key "$CONF_ENTWARE" 'Session\UPnP' "true"
+        conf_set_key "$CONF_ENTWARE" 'WebUI\Port' "$WEBUI_DEFAULT_PORT"
+    }
+}
+
+# ------------------------------------------------------------------------------
+# Удаление / режимы работы
+# ------------------------------------------------------------------------------
+
+qbt_is_installed() {
+    # Только реальный клиент. Один init-скрипт без бинарника ≠ «установлен».
+    [ -x "$BIN_DIR/qbittorrent-nox" ] && return 0
+    if need_cmd qbittorrent-nox; then
+        _p=$(command -v qbittorrent-nox 2>/dev/null || true)
+        [ -n "$_p" ] && [ -x "$_p" ] && return 0
+    fi
+    opkg list-installed 2>/dev/null | grep -q '^qbittorrent ' && return 0
+    return 1
+}
+
+uninstall_qbt() {
+    # Сначала стоп, потом всё остальное
+    stop_qbt
+
+    qbt_info "Удаляю qBittorrent (пакет, бинарники, конфиги, бэкапы, проброс «${PORT_FWD_DESC}»)..."
+
+    qbt_info "Удаляю правила проброса «${PORT_FWD_DESC}» из CLI Keenetic..."
+    remove_port_forwards_by_desc
+    keenetic_cli "system configuration save" >/dev/null 2>&1 || true
+
+    if opkg list-installed 2>/dev/null | grep -q '^qbittorrent '; then
+        opkg remove --autoremove qbittorrent 2>/dev/null || \
+            opkg remove qbittorrent 2>/dev/null || true
+    fi
+
+    rm -f \
+        "$BIN_DIR/qbittorrent-nox" \
+        "$BIN_DIR/qbittorrent-nox-original" \
+        "$BIN_DIR/aarch64-qbittorrent-nox" \
+        "$BIN_DIR/mips-qbittorrent-nox" \
+        "$BIN_DIR/mipsel-qbittorrent-nox" 2>/dev/null || true
+
+    rm -f "$INIT_SCRIPT" 2>/dev/null || true
+
+    # Конфиги + бэкапы (не сохраняем)
+    rm -rf /opt/etc/qBittorrent_entware 2>/dev/null || true
+    rm -rf /opt/etc/qBittorrent 2>/dev/null || true
+    rm -rf /opt/root/.config/qBittorrent 2>/dev/null || true
+    rm -rf "$BAK_ROOT" 2>/dev/null || true
+    rm -rf /opt/tmp/qbt-backups-kept-* 2>/dev/null || true
+
+    qbt_ok "Удаление завершено"
+}
+
+run_update_only() {
+    # Только бинарник → новая версия, конфиги не трогаем
+    SHOW_CONFIG_DIFF=0
+    qbt_info "Обновление бинарника до $QBT_VERSION (настройки не меняются)..."
+    ensure_base_package
+    stop_qbt
+    install_binary || return 1
+    start_qbt || true
+    _ver=$(installed_version || true)
+    qbt_ok "Обновлено: ${_ver:-$QBT_VERSION}"
+}
+
+run_configure_only() {
+    # Только настройка: без замены бинарника, с бэкапом
+    SHOW_CONFIG_DIFF=1
+    qbt_set_conf_layout
+    stop_qbt
+    qbt_wait_stopped || true
+    ensure_configs_exist
+    stop_qbt
+    qbt_wait_stopped || true
+    backup_configs
+    configure_auth_and_upnp
+    choose_disk_io
+    choose_speed_limits
+    choose_interface
+    configure_port_forward || true
+    choose_webui_port
+    choose_save_path
+    # Финальная запись при остановленном qBit (auth + Disk IO / iface / path)
+    stop_qbt
+    qbt_wait_stopped || true
+    configure_auth_and_upnp
+    apply_pending_session_settings
+    start_qbt || true
+    qbt_apply_after_start
+}
+
+run_install_or_update() {
+    # Установка с нуля / переустановка: бинарник + полная настройка
+    # Дифф конфигов — только в «Настроить» (run_configure_only), не при первой установке
+    SHOW_CONFIG_DIFF=0
+    ensure_base_package
+    # Всегда стоп перед правкой conf (qBit иначе затрёт файл из памяти)
+    stop_qbt
+    qbt_wait_stopped || true
+    install_binary || return 1
+    qbt_set_conf_layout "$QBT_VERSION"
+    qbt_info "Готовлю конфиги и настройки..."
+    ensure_configs_exist
+    stop_qbt
+    qbt_wait_stopped || true
+    backup_configs
+    configure_auth_and_upnp
+    choose_disk_io
+    choose_speed_limits
+    choose_interface
+    configure_port_forward || true
+    choose_webui_port
+    choose_save_path
+    # Финальная запись при остановленном qBit, затем старт
+    stop_qbt
+    qbt_wait_stopped || true
+    configure_auth_and_upnp
+    apply_pending_session_settings
+    qbt_info "Запускаю qBittorrent..."
+    start_qbt || true
+    qbt_apply_after_start
+}
+
+router_lan_ip() {
+    detect_lan_subnet
+    _ip=""
+    _out=$(keenetic_cli "show interface Bridge0" 2>/dev/null || true)
+    if [ -n "$_out" ]; then
+        _ip=$(printf '%s' "$_out" | sed -n 's/.*"address"[[:space:]]*:[[:space:]]*"\([0-9.]*\)".*/\1/p' | head -n1)
+        [ -n "$_ip" ] || _ip=$(printf '%s' "$_out" | awk '/address:/ {print $2; exit}' | tr -d '\r",')
+    fi
+    if [ -z "$_ip" ]; then
+        _ip=$(ifconfig br0 2>/dev/null | awk '/inet addr:/{sub(/.*inet addr:/,""); sub(/ .*/,""); print; exit}')
+    fi
+    if [ -z "$_ip" ]; then
+        _ip=$(ip -4 addr show br0 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1)
+    fi
+    case "$_ip" in
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*) printf '%s' "$_ip" ;;
+        *)
+            # из LAN_SUBNET 192.168.1.0/24 → 192.168.1.1
+            echo "$LAN_SUBNET" | sed 's|/24||;s/\.0$/.1/'
+            ;;
+    esac
+}
+
+webui_port_from_conf() {
+    _port=""
+    for _c in "$CONF_ENTWARE" "$CONF_ROOT"; do
+        [ -f "$_c" ] || continue
+        # 5.3+: [WebUI] Port=; до 5.3 (и до первой миграции): [Preferences] WebUI\Port=
+        _port=$(qbt_conf_line "$_c" WebUI Port | cut -d= -f2-)
+        [ -n "$_port" ] || _port=$(qbt_conf_line "$_c" Preferences 'WebUI\Port' | cut -d= -f2-)
+        [ -n "$_port" ] && break
+    done
+    [ -n "$_port" ] || _port="$WEBUI_DEFAULT_PORT"
+    printf '%s' "$_port"
+}
+
+# Дифф: только изменённые ключи. Зелёным — только «Стало».
+print_conf_diff_pair() {
+    _old_file="$1"
+    _new_file="$2"
+    [ -f "$_new_file" ] || return 1
+    ensure_workdir
+    _keys="$WORK_DIR/conf-diff-keys.$$"
+    _old_out="$WORK_DIR/conf-diff-old.$$"
+    _new_out="$WORK_DIR/conf-diff-new.$$"
+    : > "$_keys"
+    : > "$_old_out"
+    : > "$_new_out"
+
+    # Ключи из нового файла, которые новые или изменились
+    _sec=""
+    _sname=""
+    while IFS= read -r _nline || [ -n "$_nline" ]; do
+        _nline=$(printf '%s' "$_nline" | tr -d '\r')
+        case "$_nline" in
+            ''|\#*) continue ;;
+            \[*) _sec="$_nline"; _sname="${_sec#\[}"; _sname="${_sname%\]}"; continue ;;
+            *=*)
+                _k="${_nline%%=*}"
+                _oline=""
+                if [ -f "$_old_file" ]; then
+                    _oline=$(qbt_conf_line "$_old_file" "$_sname" "$_k")
+                fi
+                [ -n "$_oline" ] && [ "$_oline" = "$_nline" ] && continue
+                printf '%s\n' "$_k" >> "$_keys"
+                [ -n "$_oline" ] && printf '%s\t%s\n' "${_sec:-[?]}" "$_oline" >> "$_old_out"
+                printf '%s\t%s\n' "${_sec:-[?]}" "$_nline" >> "$_new_out"
+                ;;
+        esac
+    done < "$_new_file"
+
+    # Ключи только в старом (удалённые)
+    if [ -f "$_old_file" ]; then
+        _sec=""
+        _sname=""
+        while IFS= read -r _oline || [ -n "$_oline" ]; do
+            _oline=$(printf '%s' "$_oline" | tr -d '\r')
+            case "$_oline" in
+                ''|\#*) continue ;;
+                \[*) _sec="$_oline"; _sname="${_sec#\[}"; _sname="${_sname%\]}"; continue ;;
+                *=*)
+                    _k="${_oline%%=*}"
+                    if [ -z "$(qbt_conf_line "$_new_file" "$_sname" "$_k")" ]; then
+                        printf '%s\n' "$_k" >> "$_keys"
+                        printf '%s\t%s\n' "${_sec:-[?]}" "$_oline" >> "$_old_out"
+                    fi
+                    ;;
+            esac
+        done < "$_old_file"
+    fi
+
+    if ! [ -s "$_keys" ]; then
+        rm -f "$_keys" "$_old_out" "$_new_out" 2>/dev/null || true
+        return 1
+    fi
+
+    printf '%b\n' "${yellow}Было:${reset}"
+    if [ -s "$_old_out" ]; then
+        _prev=""
+        while IFS= read -r _row; do
+            _s="${_row%%	*}"
+            _l="${_row#*	}"
+            if [ "$_s" != "$_prev" ]; then
+                printf '%s\n' "$_s"
+                _prev="$_s"
+            fi
+            printf '%s\n' "$_l"
+        done < "$_old_out"
+    else
+        echo "(пусто — все строки ниже новые)"
+    fi
+    echo
+    printf '%b\n' "${yellow}Стало:${reset}"
+    if [ -s "$_new_out" ]; then
+        _prev=""
+        while IFS= read -r _row; do
+            _s="${_row%%	*}"
+            _l="${_row#*	}"
+            if [ "$_s" != "$_prev" ]; then
+                printf '%s\n' "$_s"
+                _prev="$_s"
+            fi
+            # Зелёным только новая/изменённая строка
+            printf '%b\n' "${green}${_l}${reset}"
+        done < "$_new_out"
+    else
+        echo "(пусто — строки только удалены)"
+    fi
+
+    rm -f "$_keys" "$_old_out" "$_new_out" 2>/dev/null || true
+    return 0
+}
+
+show_config_changes() {
+    # Только после пункта «Настроить» (есть бэкап для сравнения).
+    [ "${SHOW_CONFIG_DIFF:-0}" = "1" ] || return 0
+    [ -n "${BACKUP_DIR:-}" ] && [ -f "$BACKUP_DIR/manifest.txt" ] || return 0
+
+    printf '\n'
+    qbt_info "=== Изменения конфигов ==="
+    echo
+
+    _shown=0
+    while IFS='|' read -r _name _dest; do
+        [ -n "$_name" ] && [ -n "$_dest" ] || continue
+        _old="$BACKUP_DIR/$_name"
+        [ -f "$_dest" ] || continue
+        ensure_workdir
+        _tmp_out="$WORK_DIR/conf-diff-show.$$"
+        if print_conf_diff_pair "$_old" "$_dest" > "$_tmp_out" 2>/dev/null && [ -s "$_tmp_out" ]; then
+            _shown=1
+            qbt_warn "—— $(friendly_path "$_dest") ——"
+            cat "$_tmp_out"
+            echo
+        fi
+        rm -f "$_tmp_out" 2>/dev/null || true
+    done < "$BACKUP_DIR/manifest.txt"
+
+    [ "$_shown" -eq 0 ] && qbt_warn "Нет новых или изменённых строк."
+    echo
+}
+
+print_finish() {
+    show_config_changes
+    _ip=$(router_lan_ip)
+    _port=$(webui_port_from_conf)
+    printf '\n'
+    qbt_ok "Готово."
+    echo
+    qbt_info "=== Данные для входа ==="
+    echo "  Адрес:            http://${_ip}:${_port}"
+    echo "  Логин и пароль:   не требуется из локальной сети"
+    echo
+    qbt_warn "Если откроете WebUI снаружи — задайте пароль в настройках"
+    qbt_warn "и зайдите только через доменное имя Keenetic или VPN"
+    qbt_warn "(не открывайте порт WebUI в интернет)."
+    if [ -n "${BACKUP_DIR:-}" ] && [ -n "${BACKUP_NAMES:-}" ]; then
+        echo
+        echo "Бэкап: $(friendly_path "$BAK_ROOT")/ $BACKUP_NAMES"
+    fi
+    if [ -n "$SELECTED_SAVE_PATH" ]; then
+        echo "Загрузки: $(friendly_path "$SELECTED_SAVE_PATH")"
+    fi
+    if [ -n "$SELECTED_IFACE" ]; then
+        echo "Интерфейс qBit: $SELECTED_IFACE"
+    fi
+    if [ -n "$SELECTED_LISTEN_PORT" ]; then
+        echo "Порт торрентов: $SELECTED_LISTEN_PORT (проброс: \"${PORT_FWD_DESC}\" в разделе настроек роутера Перенаправление портов)"
+    fi
+    echo
+    qbt_warn "Напоминание: проверьте кэш в Вид → Статистика на раздаче с многими сидами."
+    echo "Если есть перегрузка кэша — смените тип ввода-вывода; если не помогло —"
+    echo "поставьте более высокие «Общие ограничения скорости» на скачивание:"
+    echo "Настройки → Скорость."
+    echo
+}
+
+# Бэкап нужен на случай неудачной настройки; после полного прохода — предложить удалить.
+offer_delete_backups() {
+    has_backups || return 0
+    qbt_read "Настройка завершена. Удалить бэкап настроек ($(friendly_path "$BAK_ROOT")/)? [y/N]: "
+    case "$REPLY" in
+        y|Y|д|Д)
+            rm -rf "$BAK_ROOT" /opt/tmp/qbt-backups-kept-* 2>/dev/null || true
+            qbt_ok "Бэкап настроек удалён."
+            ;;
+        *)
+            qbt_info "Бэкап оставлен (восстановление — в меню установщика)."
+            ;;
+    esac
+    echo
+}
+
+finish_full_setup() {
+    print_finish
+    offer_delete_backups
+}
+
+# Согласие на обновление из проверки Flashkeen: только бинарник, без меню и бэкапов.
+run_update_from_prompt() {
+    _cur="$1"
+    if [ -n "$_cur" ] && version_ge "$_cur" "$QBT_VERSION" 2>/dev/null; then
+        qbt_ok "Установлена актуальная версия: $_cur"
+        return 0
+    fi
+    run_update_only || exit 1
+    print_finish
+}
+
+existing_install_menu() {
+    _cur="$1"
+    _cur=$(printf '%s' "$_cur" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    case "$_cur" in
+        ''|'(версия не определена)') _cur="" ;;
+    esac
+
+    while true; do
+        _ip=$(router_lan_ip)
+        _port=$(webui_port_from_conf)
+        _same=0
+        if [ -n "$_cur" ] && version_eq "$_cur" "$QBT_VERSION" 2>/dev/null; then
+            _same=1
+        elif [ -n "$_cur" ] && version_ge "$_cur" "$QBT_VERSION" 2>/dev/null; then
+            _same=1
+        fi
+
+        printf '\n'
+        if [ -n "$_cur" ]; then
+            echo "  Установлено:   ${_cur}"
+        else
+            echo "  Установлено:   да"
+        fi
+        echo "  Адрес панели:  http://${_ip}:${_port}"
+        if [ -n "$_cur" ] && [ "$_same" -eq 0 ]; then
+            echo "  Доступно:      $QBT_VERSION  ($QBT_ARCH)"
+        fi
+        echo
+
+        if [ "$_same" -eq 1 ]; then
+            qbt_ok "Текущая версия соответствует установленной."
+            echo
+        elif [ -n "$_cur" ]; then
+            qbt_warn "Доступна более новая версия: $_cur → $QBT_VERSION"
+            echo
+        fi
+
+        _have_bak=0
+        has_backups && _have_bak=1
+
+        # Нумерация подряд с 1 (без «дыры», если Обновить скрыт)
+        _n=0
+        _act_update=""
+        _act_cfg=""
+        _act_reinst=""
+        _act_restore=""
+        _act_ver=""
+        if [ "$_same" -eq 0 ]; then
+            _n=$((_n + 1)); _act_update=$_n
+        fi
+        _n=$((_n + 1)); _act_cfg=$_n
+        _n=$((_n + 1)); _act_reinst=$_n
+        if [ "$_have_bak" = "1" ]; then
+            _n=$((_n + 1)); _act_restore=$_n
+        fi
+        _n=$((_n + 1)); _act_ver=$_n
+
+        if [ "$_have_bak" = "1" ]; then
+            qbt_ok "Найдены бэкапы настроек — можно восстановить (пункт ${_act_restore})."
+        fi
+
+        echo
+        [ -n "$_act_update" ] && echo "  ${_act_update}) Обновить"
+        echo "  ${_act_cfg}) Настроить — бэкап, затем только нужные ключи"
+        echo "     (бинарник не трогаем, прочие настройки конфига сохраняются)"
+        echo "  ${_act_reinst}) Переустановить — удалить пакет/конфиги и поставить с нуля"
+        [ -n "$_act_restore" ] && echo "  ${_act_restore}) Восстановить бэкап настроек"
+        echo "  ${_act_ver}) Выбрать версию"
+        echo "  0) Выход"
+        echo
+        qbt_read "Ваш выбор: "
+        case "$REPLY" in
+            0|x|X|ч|Ч)
+                qbt_info "Выход."
+                exit 0
+                ;;
+            *[!0-9]*|"")
+                qbt_err "Неверный выбор"
+                continue
+                ;;
+        esac
+        if [ -n "$_act_update" ] && [ "$REPLY" = "$_act_update" ]; then
+            run_update_only || exit 1
+            print_finish
+            return 0
+        fi
+        if [ "$REPLY" = "$_act_cfg" ]; then
+            if [ "$_cur" != "$QBT_VERSION" ]; then
+                QBT_PREAD_PWRITE_SUPPORTED="0"
+            fi
+            run_configure_only
+            finish_full_setup
+            return 0
+        fi
+        if [ "$REPLY" = "$_act_reinst" ]; then
+            printf '\n'
+            qbt_warn "Будет удалено: пакет, бинарники, конфиги, бэкапы и проброс портов."
+            qbt_read "Точно переустановить с нуля? [y/N]: "
+            case "$REPLY" in
+                y|Y|д|Д)
+                    uninstall_qbt
+                    printf '\n'
+                    qbt_info "Ставлю заново..."
+                    run_install_or_update || exit 1
+                    finish_full_setup
+                    return 0
+                    ;;
+                *)
+                    qbt_info "Отменено."
+                    continue
+                    ;;
+            esac
+        fi
+        if [ -n "$_act_restore" ] && [ "$REPLY" = "$_act_restore" ]; then
+            printf '\n'
+            qbt_info "=== Восстановление бэкапа ==="
+            if choose_and_restore_backup; then
+                print_finish
+                return 0
+            fi
+            continue
+        fi
+        if [ "$REPLY" = "$_act_ver" ]; then
+            if choose_qbt_version_menu; then
+                _cur=$(installed_version 2>/dev/null || true)
+                print_finish
+                return 0
+            fi
+            continue
+        fi
+        qbt_err "Неверный выбор"
+    done
+}
+
+# ------------------------------------------------------------------------------
+# Главный поток
+# ------------------------------------------------------------------------------
+
+main() {
+    if [ "${1:-}" = "uninstall" ] || [ "${1:-}" = "--uninstall" ]; then
+        ensure_workdir
+        uninstall_qbt
+        exit 0
+    fi
+
+    clear 2>/dev/null || printf '\033c'
+    printf '%b\n' "${light_blue}================================================${reset}"
+    printf '%b\n' "${light_blue}  qBittorrent-nox для Keenetic${reset}"
+    printf '%b\n' "${light_blue}================================================${reset}"
+    printf '\n'
+
+    if [ ! -d /opt ]; then
+        qbt_err "/opt не найден — Entware не смонтирован"
+        exit 1
+    fi
+
+    ensure_workdir
+    ensure_tools
+
+    QBT_ARCH=$(detect_arch)
+    if [ "$QBT_ARCH" = "unknown" ]; then
+        echo "Не удалось определить архитектуру автоматически."
+        echo "  1) aarch64"
+        echo "  2) mipsel"
+        echo "  3) mips"
+        qbt_read "Выбор: "
+        case "$REPLY" in
+            1) QBT_ARCH="aarch64" ;;
+            2) QBT_ARCH="mipsel" ;;
+            3) QBT_ARCH="mips" ;;
+            *) qbt_err "Отмена"; exit 1 ;;
+        esac
+    fi
+    qbt_ok "Архитектура: $QBT_ARCH"
+
+    qbt_info "Ищу последнюю версию..."
+    if ! resolve_latest; then
+        qbt_err "Не удалось определить последнюю версию для $QBT_ARCH"
+        exit 1
+    fi
+    qbt_ok "Доступно: qBittorrent $QBT_VERSION"
+    printf '  источник: %s\n' "$QBT_SOURCE_URL"
+
+    _cur=$(installed_version || true)
+
+    if qbt_is_installed; then
+        if [ "${1:-}" = "update" ]; then
+            run_update_from_prompt "$_cur"
+            return 0
+        fi
+        # Уже стоит — не гоняем установку автоматом, только меню
+        existing_install_menu "$_cur"
+        return 0
+    fi
+
+    run_install_or_update || exit 1
+    finish_full_setup
+}
+
+main "$@"

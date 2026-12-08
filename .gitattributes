@@ -1,0 +1,3 @@
+online/flashkeen text eol=lf
+installers/*.sh text eol=lf
+offline/build.py text eol=lf
